@@ -1,11 +1,49 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
   <head>
     <meta charset="utf-8" />
     <title>MotionSeq</title>
+    <style>
+      html,
+      body {
+        height: 100%;
+        margin: 0;
+      }
+      body {
+        display: flex;
+        flex-direction: column;
+      }
+      header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 8px 12px;
+      }
+      h1 {
+        margin: 0;
+        font-size: 12px;
+        font-weight: 600;
+      }
+      pre {
+        flex: 1;
+        margin: 0;
+        padding: 0 12px 12px;
+        overflow: auto;
+        white-space: pre-wrap;
+        word-break: break-word;
+        font: 11px/1.45 ui-monospace, monospace;
+      }
+    </style>
+    <!--FIGCSS-->
   </head>
   <body>
-    <!-- TODO: form UI -->
+    <header>
+      <h1>MotionSeq probe</h1>
+      <fig-button id="refresh" variant="secondary">Probe again</fig-button>
+    </header>
+    <pre id="out">Reading selection...</pre>
+    <!--FIGJS-->
     <!--SCRIPT-->
   </body>
 </html>
