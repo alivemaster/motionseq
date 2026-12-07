@@ -345,6 +345,23 @@ function appendManualEffects(lines: string[], effects: ManualKeyframeTracks['eff
   }
 }
 
+export function stripMotion(root: SceneNode): string[] {
+  const errors: string[] = []
+  eachNode(root, (node) => {
+    for (const style of [...node.animationStyles]) {
+      try {
+        node.removeAnimationStyle(style.id)
+      } catch (error) {
+        errors.push(`${layerName(node)} ${style.name}: ${errorMessage(error)}`)
+      }
+    }
+  })
+  eachNode(root, (node) => {
+    removeManual(node, errors)
+  })
+  return errors
+}
+
 function removeManual(node: SceneNode, errors: string[]): void {
   const tracks = node.manualKeyframeTracks
   for (const key of Object.keys(tracks)) {

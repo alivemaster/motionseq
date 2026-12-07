@@ -13,12 +13,18 @@
         display: flex;
         flex-direction: column;
       }
-      header {
+      header,
+      footer {
         display: flex;
         align-items: center;
         justify-content: space-between;
         gap: 8px;
         padding: 8px 12px;
+      }
+      footer {
+        align-items: stretch;
+        flex-direction: column;
+        padding-bottom: 12px;
       }
       h1 {
         margin: 0;
@@ -34,15 +40,32 @@
         word-break: break-word;
         font: 11px/1.45 ui-monospace, monospace;
       }
+      #status {
+        margin: 0;
+        white-space: pre-wrap;
+        word-break: break-word;
+        font: 11px/1.45 ui-monospace, monospace;
+      }
+      footer div {
+        display: flex;
+        gap: 8px;
+      }
     </style>
     <!--FIGCSS-->
   </head>
   <body>
     <header>
-      <h1>MotionSeq probe</h1>
+      <h1>MotionSeq</h1>
       <fig-button id="refresh" variant="secondary">Probe again</fig-button>
     </header>
     <pre id="out">Reading selection...</pre>
+    <footer>
+      <p id="status">One frame, 60fps, scale 1. Names are {frame}_0000.png.</p>
+      <div>
+        <fig-button id="export" variant="primary">Export PNG sequence</fig-button>
+        <fig-button id="cancel" variant="secondary" disabled>Cancel</fig-button>
+      </div>
+    </footer>
     <!--FIGJS-->
     <!--SCRIPT-->
   </body>
