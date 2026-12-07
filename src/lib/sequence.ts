@@ -33,6 +33,8 @@ interface Channels {
   translationY?: KeyframeBinding
   translationXY?: KeyframeBinding
   rotation?: KeyframeBinding
+  width?: KeyframeBinding
+  height?: KeyframeBinding
   opacity?: KeyframeBinding
   fills: PaintChannel[]
   strokes: PaintChannel[]
@@ -95,7 +97,7 @@ export async function exportSelection(handlers: ExportHandlers): Promise<string[
   }
   if (scan.plans.length === 0) {
     throw new Error(
-      `Frame "${layerName(frame)}" has no position, rotation, opacity, or solid color tracks.\n${scan.notes.join('\n')}`,
+      `Frame "${layerName(frame)}" has no position, rotation, size, opacity, or solid color tracks.\n${scan.notes.join('\n')}`,
     )
   }
 
@@ -175,6 +177,12 @@ function applyAt(item: PreparedNode, time: number): void {
   if (channels.rotation) {
     write.rotation = expectFloat(sampleBinding(channels.rotation, time, `${label} ROTATION`), `${label} ROTATION`)
   }
+  if (channels.width) {
+    write.width = expectFloat(sampleBinding(channels.width, time, `${label} WIDTH`), `${label} WIDTH`)
+  }
+  if (channels.height) {
+    write.height = expectFloat(sampleBinding(channels.height, time, `${label} HEIGHT`), `${label} HEIGHT`)
+  }
   if (channels.opacity) {
     write.opacity = expectFloat(sampleBinding(channels.opacity, time, `${label} OPACITY`), `${label} OPACITY`)
   }
@@ -211,7 +219,9 @@ function pair(clone: FrameNode, plans: Plan[]): PreparedNode[] {
       plan.channels.translationX ||
         plan.channels.translationY ||
         plan.channels.translationXY ||
-        plan.channels.rotation,
+        plan.channels.rotation ||
+        plan.channels.width ||
+        plan.channels.height,
     )
     return {
       node,
@@ -255,6 +265,16 @@ function readChannels(animations: Animations, label: string, scan: Scan): Channe
       case 'ROTATION':
         assertTracks(binding, where)
         channels.rotation = binding
+        supported = true
+        break
+      case 'WIDTH':
+        assertTracks(binding, where)
+        channels.width = binding
+        supported = true
+        break
+      case 'HEIGHT':
+        assertTracks(binding, where)
+        channels.height = binding
         supported = true
         break
       case 'OPACITY':
