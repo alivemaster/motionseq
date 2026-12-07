@@ -23,9 +23,15 @@ export class ExportCancelledError extends Error {
 }
 
 export interface ExportHandlers {
+  debug: boolean
   isCancelled: () => boolean
   onBegin: (info: { count: number; zipName: string }) => void
   onFrame: (frame: { name: string; bytes: Uint8Array; index: number; count: number }) => void
+}
+
+export interface ExportResult {
+  notes: string[]
+  debugFile?: string
 }
 
 interface Channels {
@@ -72,7 +78,7 @@ export function removeActiveClone(): void {
   if (clone && !clone.removed) clone.remove()
 }
 
-export async function exportSelection(handlers: ExportHandlers): Promise<string[]> {
+export async function exportSelection(handlers: ExportHandlers): Promise<ExportResult> {
   const frame = resolveFrame()
   if (frame.timelines.length === 0) {
     throw new Error(`Frame "${layerName(frame)}" has no Motion timeline.`)
@@ -126,13 +132,14 @@ export async function exportSelection(handlers: ExportHandlers): Promise<string[
     const prepared = pair(clone, scan.plans)
     const stem = fileStem(frame.name)
     const names = times.map((_, index) => `${stem}_${String(index).padStart(4, '0')}.png`)
+    const debugFrames: DebugFrame[] | null = handlers.debug ? [] : null
     handlers.onBegin({ count: times.length, zipName: `${stem}.zip` })
 
     for (let index = 0; index < times.length; index += 1) {
       if (handlers.isCancelled()) throw new ExportCancelledError()
       if (clone.removed) throw new Error('The temporary copy was removed.')
       const time = times[index]
-      for (const item of prepared) applyAt(item, time)
+      const writes = prepared.map((item) => ({ item, write: applyAt(item, time) }))
       const bytes = await clone.exportAsync({
         format: 'PNG',
         constraint: { type: 'SCALE', value: SCALE },
@@ -141,16 +148,27 @@ export async function exportSelection(handlers: ExportHandlers): Promise<string[
         useAbsoluteBounds: true,
       })
       if (handlers.isCancelled()) throw new ExportCancelledError()
+      if (debugFrames) {
+        debugFrames.push({
+          index,
+          time,
+          name: names[index],
+          nodes: writes.map(({ item, write }) => debugNode(item, write)),
+        })
+      }
       handlers.onFrame({ name: names[index], bytes, index, count: times.length })
     }
 
-    return [`${names[0]} … ${names[names.length - 1]}`, ...scan.notes]
+    const notes = [`${names[0]} … ${names[names.length - 1]}`, ...scan.notes]
+    if (!debugFrames) return { notes }
+    notes.push('Debug log: debug.jsonc')
+    return { notes, debugFile: debugText(debugFrames) }
   } finally {
     removeActiveClone()
   }
 }
 
-function applyAt(item: PreparedNode, time: number): void {
+function applyAt(item: PreparedNode, time: number): FrameWrite {
   const { channels, label } = item
   const write: FrameWrite = {}
   let dx = 0
@@ -205,6 +223,7 @@ function applyAt(item: PreparedNode, time: number): void {
     }))
   }
   applyFrame(item.node, item.rest, write, label)
+  return write
 }
 
 function pair(clone: FrameNode, plans: Plan[]): PreparedNode[] {
@@ -468,4 +487,173 @@ function layerName(node: { name: string }): string {
 function seconds(value: number): string {
   if (!Number.isFinite(value)) return String(value)
   return String(Math.round(value * 1e4) / 1e4)
+}
+
+interface DebugFrame {
+  index: number
+  time: number
+  name: string
+  nodes: DebugNode[]
+}
+
+interface DebugNode {
+  label: string
+  rest?: {
+    x: number
+    y: number
+    rotation: number
+    width: number
+    height: number
+    aspect: { x: number; y: number } | null
+  }
+  write: FrameWrite
+  pose: DebugPose
+}
+
+interface DebugPose {
+  x?: number
+  y?: number
+  rotation?: number
+  width?: number
+  height?: number
+  relativeTransform?: [[number, number, number], [number, number, number]]
+  opacity?: number
+  layoutPositioning?: 'AUTO' | 'ABSOLUTE'
+  parentLayout: string | null
+  renderBounds?: { x: number; y: number; width: number; height: number } | null
+  fills?: DebugPaint[] | 'mixed'
+  strokes?: DebugPaint[] | 'mixed'
+}
+
+interface DebugPaint {
+  type: string
+  visible?: boolean
+  color?: RGBA
+}
+
+const DEBUG_HEADER = `// MotionSeq debug log.
+// Produced when Debug is checked. One JSON array, in export order.
+// Item i is frame i (from 0). Numbers are raw samples and read-backs, not rounded.
+// Only layers that were written this frame are listed. Skipped tracks stay in the plugin status text.
+//
+// index
+//     Frame index, from 0.
+// time
+//     Sample time in seconds. Equal to index / fps, and less than the timeline duration.
+// name
+//     PNG file name for this frame.
+// nodes[].label
+//     Layer path. A same-named sibling is marked with #index.
+// nodes[].rest
+//     Layout pose after motion was removed. Every frame is recomputed from this pose.
+//     Present only when the layer takes position, rotation, or size.
+//     x, y: top-left in the parent. rotation: rest angle in degrees, positive counterclockwise, same sign as node.rotation.
+//     width, height: rest size. aspect: locked ratio {x, y}, or null when proportions are not locked.
+// nodes[].write
+//     Sampled values for this frame, before they are clamped or wrapped. Missing fields were not animated.
+//     translation: offset in the layer's own axes, x right, y down. It is not an absolute position.
+//         The write rotates that offset by the rest angle, then solves the top-left so the visual center stays the pivot.
+//         pose.x/y is therefore not rest.x/y + translation.
+//     rotation: degrees added to the rest angle, not wrapped. node.rotation is wrapped to -180..180.
+//     width, height: sampled size. If only one side is sampled and aspect is set, the other side follows the ratio.
+//     opacity: 0-1.
+//     fills, strokes: solid paints. index is the paints array index. color r/g/b/a are 0-1.
+//         RGB is written to paint.color. A is written to paint.opacity.
+// nodes[].pose
+//     Properties read back from the temporary copy after the write and after exportAsync.
+//     These are the static values the PNG used. Opacity and color channels are clamped to 0-1.
+//     x, y, rotation, width, height, opacity: the node fields of those names.
+//     relativeTransform: Figma's 2x3 matrix relative to the parent, [[a, b, tx], [c, d, ty]].
+//     layoutPositioning: AUTO or ABSOLUTE. Omitted when the node has no such field.
+//     parentLayout: the parent's layoutMode, or null when the parent is not an auto-layout frame.
+//     renderBounds: absoluteRenderBounds, or null when the node has no pixels. Omitted when the node has no such field.
+//     fills, strokes: paints read back. color.a is paint.opacity. A non-solid paint records type and visible only.
+//         fills is "mixed" when the node reported mixed fills. Omitted when the node has no such field.`
+
+function debugText(frames: DebugFrame[]): string {
+  return `${DEBUG_HEADER}\n${JSON.stringify(frames, null, 2)}\n`
+}
+
+function debugNode(item: PreparedNode, write: FrameWrite): DebugNode {
+  const node: DebugNode = {
+    label: item.label,
+    write: copyWrite(write),
+    pose: readPose(item.node),
+  }
+  if (item.rest) node.rest = copyRest(item.rest)
+  return node
+}
+
+function copyRest(rest: RestPose): NonNullable<DebugNode['rest']> {
+  return {
+    x: rest.x,
+    y: rest.y,
+    rotation: rest.rotation,
+    width: rest.width,
+    height: rest.height,
+    aspect: rest.aspect ? { x: rest.aspect.x, y: rest.aspect.y } : null,
+  }
+}
+
+function copyWrite(write: FrameWrite): FrameWrite {
+  return {
+    ...(write.translation ? { translation: { x: write.translation.x, y: write.translation.y } } : {}),
+    ...(write.rotation !== undefined ? { rotation: write.rotation } : {}),
+    ...(write.width !== undefined ? { width: write.width } : {}),
+    ...(write.height !== undefined ? { height: write.height } : {}),
+    ...(write.opacity !== undefined ? { opacity: write.opacity } : {}),
+    ...(write.fills
+      ? { fills: write.fills.map((fill) => ({ index: fill.index, color: { ...fill.color } })) }
+      : {}),
+    ...(write.strokes
+      ? { strokes: write.strokes.map((stroke) => ({ index: stroke.index, color: { ...stroke.color } })) }
+      : {}),
+  }
+}
+
+function readPose(node: SceneNode): DebugPose {
+  const pose: DebugPose = {
+    parentLayout: node.parent && 'layoutMode' in node.parent ? node.parent.layoutMode : null,
+  }
+  if ('x' in node && 'rotation' in node && 'relativeTransform' in node) {
+    pose.x = node.x
+    pose.y = node.y
+    pose.rotation = node.rotation
+    pose.width = node.width
+    pose.height = node.height
+    const transform = node.relativeTransform
+    pose.relativeTransform = [
+      [transform[0][0], transform[0][1], transform[0][2]],
+      [transform[1][0], transform[1][1], transform[1][2]],
+    ]
+  }
+  if ('opacity' in node) pose.opacity = node.opacity
+  if ('layoutPositioning' in node) pose.layoutPositioning = node.layoutPositioning
+  if ('absoluteRenderBounds' in node) {
+    const bounds = node.absoluteRenderBounds
+    pose.renderBounds = bounds
+      ? { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height }
+      : null
+  }
+  if ('fills' in node) {
+    pose.fills = node.fills === figma.mixed ? 'mixed' : plainPaints(node.fills)
+  }
+  if ('strokes' in node) pose.strokes = plainPaints(node.strokes)
+  return pose
+}
+
+function plainPaints(paints: readonly Paint[]): DebugPaint[] {
+  return paints.map((paint) => {
+    const plain: DebugPaint = { type: paint.type }
+    if (typeof paint.visible === 'boolean') plain.visible = paint.visible
+    if (paint.type === 'SOLID') {
+      plain.color = {
+        r: paint.color.r,
+        g: paint.color.g,
+        b: paint.color.b,
+        a: paint.opacity ?? 1,
+      }
+    }
+    return plain
+  })
 }

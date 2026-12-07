@@ -1,14 +1,12 @@
 import { Zip, ZipPassThrough } from 'fflate'
-import type { CancelRequest, ExportRequest, RefreshRequest, UiMessage } from './lib/messages'
+import type { CancelRequest, ExportRequest, UiMessage } from './lib/messages'
 
-const output = document.querySelector('#out')
-const refresh = document.querySelector('#refresh')
+const debugBox = document.querySelector('#debug')
 const exportButton = document.querySelector('#export')
 const cancelButton = document.querySelector('#cancel')
 const status = document.querySelector('#status')
 if (
-  !(output instanceof HTMLPreElement) ||
-  !(refresh instanceof HTMLElement) ||
+  !(debugBox instanceof HTMLElement) ||
   !(exportButton instanceof HTMLElement) ||
   !(cancelButton instanceof HTMLElement) ||
   !(status instanceof HTMLElement)
@@ -16,7 +14,7 @@ if (
   throw new Error('MotionSeq UI is missing its root nodes')
 }
 
-const controls = { refresh, exportButton, cancelButton, status }
+const controls = { debugBox, exportButton, cancelButton, status }
 let session: ZipSession | null = null
 let uiFailed = false
 
@@ -30,16 +28,12 @@ const failExport = (text: string): void => {
   parent.postMessage({ pluginMessage: message }, '*')
 }
 
-refresh.addEventListener('click', () => {
-  const message = { type: 'refresh' } satisfies RefreshRequest
-  parent.postMessage({ pluginMessage: message }, '*')
-})
-
 exportButton.addEventListener('click', () => {
   uiFailed = false
+  const debug = checked(controls.debugBox)
   setBusy(true)
   status.textContent = 'Preparing export…'
-  const message = { type: 'export' } satisfies ExportRequest
+  const message = { type: 'export', debug } satisfies ExportRequest
   parent.postMessage({ pluginMessage: message }, '*')
 })
 
@@ -51,10 +45,6 @@ cancelButton.addEventListener('click', () => {
 window.onmessage = (event: MessageEvent<{ pluginMessage?: UiMessage }>) => {
   const message = event.data?.pluginMessage
   if (!message) return
-  if (message.type === 'probe') {
-    output.textContent = message.text
-    return
-  }
   if (message.type === 'export-begin') {
     uiFailed = false
     session?.discard()
@@ -84,6 +74,14 @@ window.onmessage = (event: MessageEvent<{ pluginMessage?: UiMessage }>) => {
       return
     }
     const count = current.count
+    if (message.debugFile) {
+      try {
+        current.add('debug.jsonc', new TextEncoder().encode(message.debugFile))
+      } catch (error) {
+        failExport(error instanceof Error ? error.message : String(error))
+        return
+      }
+    }
     const saved = current.finish()
     setBusy(false)
     if (!saved || uiFailed) return
@@ -168,8 +166,12 @@ function toBytes(value: unknown): Uint8Array {
   throw new Error('Export frame was missing PNG bytes')
 }
 
+function checked(element: HTMLElement): boolean {
+  return 'checked' in element && element.checked === true
+}
+
 function setBusy(busy: boolean): void {
-  setDisabled(controls.refresh, busy)
+  setDisabled(controls.debugBox, busy)
   setDisabled(controls.exportButton, busy)
   setDisabled(controls.cancelButton, !busy)
 }

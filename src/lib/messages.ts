@@ -1,14 +1,6 @@
-export interface ProbeResult {
-  type: 'probe'
-  text: string
-}
-
-export interface RefreshRequest {
-  type: 'refresh'
-}
-
 export interface ExportRequest {
   type: 'export'
+  debug: boolean
 }
 
 export interface CancelRequest {
@@ -32,6 +24,7 @@ export interface ExportFrameMessage {
 export interface ExportDone {
   type: 'export-done'
   notes: string[]
+  debugFile?: string
 }
 
 export interface ExportFailed {
@@ -43,4 +36,4 @@ export interface ExportCancelledMessage {
   type: 'export-cancelled'
 }
 
-export type UiMessage = ProbeResult | ExportBegin | ExportFrameMessage | ExportDone | ExportFailed | ExportCancelledMessage
+export type UiMessage = ExportBegin | ExportFrameMessage | ExportDone | ExportFailed | ExportCancelledMessage

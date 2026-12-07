@@ -18,6 +18,16 @@ function inline(tag: 'style' | 'script', source: string): string {
   return `<${tag}>\n${source.replace(closer, `<\\/${tag}`)}\n</${tag}>`
 }
 
+// dist/fig.js is one script ending in `export{...}`. A classic script tag rejects that
+// and then none of the components are registered.
+function classicScript(source: string): string {
+  const classic = source.replace(/\n?export\{[^}]*\};?\s*$/, '\n')
+  if (/\b(?:import|export)\b/.test(classic)) {
+    throw new Error('fig.js still has import or export, so it cannot run in a classic script')
+  }
+  return inline('script', classic)
+}
+
 function writeUi(js: string): void {
   let html = readFileSync('src/ui.html', 'utf8')
   for (const marker of Object.values(markers)) {
@@ -25,7 +35,7 @@ function writeUi(js: string): void {
   }
   const pieces = {
     [markers.css]: inline('style', readFileSync(`${figDir}/fig.css`, 'utf8')),
-    [markers.fig]: inline('script', readFileSync(`${figDir}/fig.js`, 'utf8')),
+    [markers.fig]: classicScript(readFileSync(`${figDir}/fig.js`, 'utf8')),
     [markers.script]: inline('script', js),
   }
   html = html.replace(
