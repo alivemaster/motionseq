@@ -6,44 +6,112 @@
     <!--FIGCSS-->
     <style>
       html,
-      body {
+      body,
+      #app {
         height: 100%;
-        margin: 0;
       }
       body {
-        display: flex;
-        align-items: center;
-        box-sizing: border-box;
-        padding: 0 12px;
-      }
-      #bar {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        width: 100%;
-      }
-      #status {
-        flex: 1;
-        min-width: 0;
         margin: 0;
         overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
-        color: var(--figma-color-text);
-        font-family: var(--font-family);
-        font-size: var(--text-body-medium-font-size);
-        font-weight: var(--text-body-medium-font-weight);
-        line-height: var(--text-body-medium-line-height);
-        letter-spacing: var(--text-body-medium-letter-spacing);
-        font-variant-numeric: var(--font-variant-numeric);
+      }
+      #app {
+        display: flex;
+        flex-direction: column;
+        width: 100%;
+      }
+      #scales {
+        flex: 1 1 auto;
+        min-height: 0;
+        overflow: auto;
+      }
+      .row-actions {
+        display: flex;
+        align-items: center;
+      }
+      .combo,
+      .choice {
+        display: flex;
+        flex: 1 1 0;
+        width: 100%;
+        min-width: 0;
+      }
+      .combo > .input-combo {
+        flex: 1 1 auto;
+        width: 100%;
+        min-width: 0;
+      }
+      .combo fig-input-text {
+        flex: 1 1 auto;
+        min-width: 0;
+      }
+      .combo fig-button[type="select"][icon] {
+        width: var(--spacer-4);
+        flex: 0 0 var(--spacer-4);
+        padding: 0;
+      }
+      .choice fig-button[type="select"] {
+        flex: 1 1 auto;
+        width: 100%;
+        min-width: 0;
+        justify-content: flex-start;
+      }
+      fig-menu::part(listbox) {
+        box-sizing: border-box;
+        width: var(--menu-width);
+        min-width: var(--menu-width);
+        max-width: var(--menu-width);
+      }
+      dialog.row-popup[is="fig-popup"][variant="popover"] {
+        box-sizing: border-box;
+        width: 17.5rem;
+        max-height: calc(100vh - var(--spacer-4));
+        overflow: hidden;
+      }
+      dialog.row-popup[is="fig-popup"][variant="popover"][open] {
+        display: flex;
+        flex-direction: column;
+      }
+      dialog.row-popup[is="fig-popup"][variant="popover"] > fig-header {
+        position: static;
+        flex: 0 0 auto;
+        background: var(--fig-popup-bg-color, var(--figma-color-bg));
+      }
+      dialog.row-popup > .row-popup-body {
+        min-height: 0;
+        flex: 1 1 auto;
+        overflow: auto;
+      }
+      #footer {
+        box-sizing: border-box;
+        flex: 0 0 auto;
+        min-height: calc(1lh + 2 * var(--spacer-2-5));
+      }
+      #footer > p {
+        margin: 0;
+        white-space: pre-wrap;
+      }
+      #message.is-error {
+        color: var(--figma-color-text-danger);
       }
     </style>
   </head>
   <body>
-    <div id="bar">
-      <p id="status">0 Frames, 0 images</p>
-      <fig-checkbox id="debug" label="Debug"></fig-checkbox>
-      <fig-button id="action" variant="secondary">Export</fig-button>
+    <div id="app">
+      <fig-header>
+        <h3 id="status">0 frames, 0 images</h3>
+        <fig-checkbox id="debug" label="Debug"></fig-checkbox>
+        <fig-button id="action" variant="secondary">Export</fig-button>
+      </fig-header>
+      <fig-header borderless>
+        <h3>Settings</h3>
+        <fig-button id="add-scale" variant="ghost" icon aria-label="Add export">
+          <fig-icon name="add"></fig-icon>
+        </fig-button>
+      </fig-header>
+      <div id="scales"></div>
+      <fig-content id="footer">
+        <p id="message" hidden></p>
+      </fig-content>
     </div>
     <!--FIGJS-->
     <!--SCRIPT-->

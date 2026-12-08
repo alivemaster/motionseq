@@ -16,9 +16,25 @@ const PRESET_BEZIER: Partial<Record<MotionEasing['type'], EasingFunctionBezier>>
 
 const OPERATIONS = ['SET', 'OFFSET', 'SCALE'] as const
 
+export const MAX_FRAMES = 100_000
+
+export const FRAME_LIMIT_TEXT = `This timeline would export more than ${MAX_FRAMES} frames. Lower the frame rate or shorten the timeline.`
+
+export function frameCount(duration: number, fps: number): number {
+  if (!Number.isFinite(duration) || !Number.isFinite(fps) || duration <= 0 || fps <= 0) return 0
+  let count = 0
+  while (count / fps < duration) {
+    count += 1
+    if (count > MAX_FRAMES) return count
+  }
+  return count
+}
+
 export function sampleTimes(duration: number, fps: number): number[] {
+  const count = frameCount(duration, fps)
+  if (count > MAX_FRAMES) throw new Error(FRAME_LIMIT_TEXT)
   const times: number[] = []
-  for (let index = 0; index / fps < duration; index += 1) times.push(index / fps)
+  for (let index = 0; index < count; index += 1) times.push(index / fps)
   return times
 }
 

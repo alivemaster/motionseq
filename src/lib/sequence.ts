@@ -1,19 +1,13 @@
 import { applyFrame, readRest, type FrameWrite, type RestPose } from './apply'
-import {
-  assertEasingSupported,
-  expectColor,
-  expectFloat,
-  expectVector,
-  sampleBinding,
-  sampleTimes,
-} from './interpolate'
+import { assertEasingSupported, expectColor, expectFloat, expectVector, sampleBinding, sampleTimes } from './interpolate'
+import type { ExportItem, ExportRequest, FrameReport, ScaleRow, SummaryMessage } from './messages'
+import { fileName, foldersFor, itemFromScale, resolvedPrefix, skipReason, zipNameFor, zipPath } from './names'
 import { stripMotion } from './probe'
 
-const FPS = 60
-const SCALE = 1
 const EXPORT_PREFIX = 'MotionSeq export - '
 const PROBE_PREFIX = 'MotionSeq probe - '
 const RESERVED = new Set(['fills', 'strokes', 'effects'])
+const DEFAULT_ROW: ScaleRow = { format: 'PNG', scale: 1, suffix: '' }
 
 export class ExportCancelledError extends Error {
   constructor() {
@@ -23,10 +17,20 @@ export class ExportCancelledError extends Error {
 }
 
 export interface ExportHandlers {
-  debug: boolean
+  job: ExportRequest
   isCancelled: () => boolean
   onBegin: (info: { count: number; zipName: string }) => void
-  onFrame: (frame: { name: string; bytes: Uint8Array; index: number; count: number }) => void
+  onFrame: (frame: {
+    name: string
+    bytes: Uint8Array
+    index: number
+    count: number
+    frame: number
+    frameCount: number
+    scale: number
+    fps: number
+    board: string
+  }) => Promise<void>
 }
 
 export interface ExportResult {
@@ -63,6 +67,30 @@ interface Scan {
   sawManual: boolean
 }
 
+interface Target {
+  frame: FrameNode
+  source: SceneNode
+}
+
+interface Inspection {
+  report: FrameReport
+  plans: Plan[]
+}
+
+interface ItemRun {
+  item: ExportItem
+  times: number[]
+}
+
+interface Ready {
+  frame: FrameNode
+  name: string
+  runs: ItemRun[]
+  plans: Plan[]
+  notes: string[]
+  folder: string | null
+}
+
 interface PreparedNode {
   node: SceneNode
   label: string
@@ -72,21 +100,9 @@ interface PreparedNode {
 
 let activeClone: FrameNode | null = null
 
-const SCALES = 1
-
-export function selectionSummary(): { frames: number; images: number } {
-  const none = { frames: 0, images: 0 }
-  let frame: FrameNode
-  try {
-    frame = resolveFrame()
-  } catch {
-    return none
-  }
-  if (frame.timelines.length !== 1) return none
-  const duration = frame.timelines[0].duration
-  if (!Number.isFinite(duration) || duration <= 0) return none
-  const frames = sampleTimes(duration, FPS).length
-  return { frames, images: frames * SCALES }
+export function selectionReport(): SummaryMessage {
+  const { notice, targets } = collectTargets()
+  return { type: 'summary', notice, frames: targets.map((target) => inspect(target).report) }
 }
 
 export function removeActiveClone(): void {
@@ -96,93 +112,149 @@ export function removeActiveClone(): void {
 }
 
 export async function exportSelection(handlers: ExportHandlers): Promise<ExportResult> {
-  const frame = resolveFrame()
-  if (frame.timelines.length === 0) {
-    throw new Error(`Frame "${layerName(frame)}" has no Motion timeline.`)
-  }
-  if (frame.timelines.length > 1) {
-    throw new Error(
-      `Frame "${layerName(frame)}" has ${frame.timelines.length} timelines. This step exports one timeline.`,
-    )
-  }
-  const duration = frame.timelines[0].duration
-  if (!Number.isFinite(duration) || duration <= 0) {
-    throw new Error(`Frame "${layerName(frame)}" has a timeline duration of ${duration}s. Nothing to export.`)
-  }
+  const job = handlers.job
+  const { notice, targets } = collectTargets()
+  if (targets.length === 0) throw new Error(notice ?? 'Nothing to export.')
 
-  const scan: Scan = { plans: [], notes: [], sawManual: false }
-  walk(frame, (node, indexPath, label) => {
-    const channels = readChannels(node.animations, label, scan)
-    if (channels) scan.plans.push({ indexPath, label, channels })
+  const notes: string[] = []
+  if (notice) notes.push(notice)
+  const ready: Ready[] = []
+  for (const target of targets) {
+    const inspection = inspect(target)
+    const problem = boardProblem(inspection, job)
+    if (problem) {
+      notes.push(problem)
+      continue
+    }
+    const duration = inspection.report.duration
+    if (duration === null) continue
+    const items = job.itemsLocked
+      ? job.items
+      : inspection.report.scales.map((row) => itemFromScale(row.scale, row.suffix))
+    ready.push({
+      frame: target.frame,
+      name: inspection.report.name,
+      runs: items.map((item) => ({ item, times: sampleTimes(duration, item.fps) })),
+      plans: inspection.plans,
+      notes: inspection.report.notes,
+      folder: null,
+    })
+  }
+  if (ready.length === 0) throw new Error(notes.join('\n') || 'Nothing to export.')
+
+  const folders = foldersFor(ready.map((board) => board.name))
+  ready.forEach((board, index) => {
+    board.folder = folders[index] ?? null
   })
-  if (!scan.sawManual) {
-    throw new Error(`Frame "${layerName(frame)}" has a Motion timeline but no manual tracks.`)
-  }
-  if (scan.plans.length === 0) {
-    throw new Error(
-      `Frame "${layerName(frame)}" has no position, rotation, size, opacity, or solid color tracks.\n${scan.notes.join('\n')}`,
-    )
-  }
+  const count = ready.reduce(
+    (sum, board) => sum + board.runs.reduce((images, run) => images + run.times.length, 0),
+    0,
+  )
+  handlers.onBegin({ count, zipName: zipNameFor(ready.map((board) => board.name)) })
 
-  const times = sampleTimes(duration, FPS)
-  if (times.length === 0) {
-    throw new Error(`Frame "${layerName(frame)}" has no frames at ${FPS}fps.`)
-  }
-
+  removeActiveClone()
   removeLeftovers()
+  const debugFrames: DebugFrame[] | null = job.debug ? [] : null
+  let index = 0
+  for (const board of ready) {
+    if (handlers.isCancelled()) throw new ExportCancelledError()
+    try {
+      index = await exportBoard(board, handlers, index, count, debugFrames)
+      for (const note of board.notes) notes.push(`${board.name}: ${note}`)
+    } catch (error) {
+      if (error instanceof ExportCancelledError) throw error
+      notes.push(error instanceof Error ? error.message : String(error))
+    }
+  }
+  if (index === 0) throw new Error(notes.join('\n') || 'Nothing was exported.')
+  if (debugFrames) {
+    notes.push('Debug log: debug.jsonc')
+    return { notes, debugFile: debugText(debugFrames) }
+  }
+  return { notes }
+}
+
+async function exportBoard(
+  board: Ready,
+  handlers: ExportHandlers,
+  index: number,
+  count: number,
+  debugFrames: DebugFrame[] | null,
+): Promise<number> {
+  const { frame } = board
   const clone = frame.clone()
   clone.name = `${EXPORT_PREFIX}${frame.name}`
   activeClone = clone
   try {
     const parent = frame.parent
     if (!parent || !('appendChild' in parent)) {
-      throw new Error('The frame has no parent to hold the temporary copy.')
+      throw new Error(`Frame "${board.name}" has no parent to hold the temporary copy.`)
     }
     parent.appendChild(clone)
     const stripErrors = stripMotion(clone)
     if (stripErrors.length > 0) {
-      throw new Error(`Could not remove motion from the copy:\n${stripErrors.join('\n')}`)
+      throw new Error(`Could not remove motion from "${board.name}":\n${stripErrors.join('\n')}`)
     }
+    await clearFrameFill(clone)
     clone.x = frame.x + frame.width + 8000
     clone.y = frame.y
 
-    const prepared = pair(clone, scan.plans)
-    const stem = fileStem(frame.name)
-    const names = times.map((_, index) => `${stem}_${String(index).padStart(4, '0')}.png`)
-    const debugFrames: DebugFrame[] | null = handlers.debug ? [] : null
-    handlers.onBegin({ count: times.length, zipName: `${stem}.zip` })
-
-    for (let index = 0; index < times.length; index += 1) {
-      if (handlers.isCancelled()) throw new ExportCancelledError()
-      if (clone.removed) throw new Error('The temporary copy was removed.')
-      const time = times[index]
-      const writes = prepared.map((item) => ({ item, write: applyAt(item, time) }))
-      const bytes = await clone.exportAsync({
-        format: 'PNG',
-        constraint: { type: 'SCALE', value: SCALE },
-        colorProfile: 'SRGB',
-        contentsOnly: true,
-        useAbsoluteBounds: true,
-      })
-      if (handlers.isCancelled()) throw new ExportCancelledError()
-      if (debugFrames) {
-        debugFrames.push({
-          index,
-          time,
-          name: names[index],
-          nodes: writes.map(({ item, write }) => debugNode(item, write)),
+    const prepared = pair(clone, board.plans)
+    for (const run of board.runs) {
+      const prefix = resolvedPrefix(run.item.prefix, frame.name)
+      for (let frameIndex = 0; frameIndex < run.times.length; frameIndex += 1) {
+        if (handlers.isCancelled()) throw new ExportCancelledError()
+        if (clone.removed) throw new Error(`The temporary copy of "${board.name}" was removed.`)
+        const time = run.times[frameIndex]
+        if (time === undefined) continue
+        const writes = prepared.map((item) => ({ item, write: applyAt(item, time) }))
+        const bytes = await clone.exportAsync({
+          format: 'PNG',
+          constraint: { type: 'SCALE', value: run.item.scale },
+          colorProfile: 'SRGB',
+          contentsOnly: true,
+          useAbsoluteBounds: true,
         })
+        if (handlers.isCancelled()) throw new ExportCancelledError()
+        const name = zipPath(
+          board.folder,
+          fileName(prefix, run.item.connector, run.item.start + frameIndex, run.item.digits, run.item.suffix),
+        )
+        await handlers.onFrame({
+          name,
+          bytes,
+          index,
+          count,
+          frame: frameIndex + 1,
+          frameCount: run.times.length,
+          scale: run.item.scale,
+          fps: run.item.fps,
+          board: board.name,
+        })
+        index += 1
+        if (debugFrames) {
+          debugFrames.push({
+            board: board.name,
+            index: frameIndex,
+            time,
+            fps: run.item.fps,
+            scale: run.item.scale,
+            name,
+            nodes: writes.map(({ item, write }) => debugNode(item, write)),
+          })
+        }
       }
-      handlers.onFrame({ name: names[index], bytes, index, count: times.length })
     }
-
-    const notes = [`${names[0]} … ${names[names.length - 1]}`, ...scan.notes]
-    if (!debugFrames) return { notes }
-    notes.push('Debug log: debug.jsonc')
-    return { notes, debugFile: debugText(debugFrames) }
+    return index
   } finally {
     removeActiveClone()
   }
+}
+
+async function clearFrameFill(clone: FrameNode): Promise<void> {
+  const styleId = clone.fillStyleId
+  if (typeof styleId === 'string' && styleId !== '') await clone.setFillStyleIdAsync('')
+  clone.fills = []
 }
 
 function applyAt(item: PreparedNode, time: number): FrameWrite {
@@ -407,12 +479,19 @@ function isBinding(value: object): value is KeyframeBinding {
   return 'tracks' in value && 'baseValue' in value && 'timelineDuration' in value
 }
 
-function resolveFrame(): FrameNode {
+function boardProblem(inspection: Inspection, job: ExportRequest): string | null {
+  return skipReason(inspection.report, job.itemsLocked ? job.items : null)
+}
+
+function collectTargets(): { notice: string | null; targets: Target[] } {
   const selection = figma.currentPage.selection
   if (selection.length === 0) {
-    throw new Error('Nothing is selected. Select one frame with a Motion timeline, or a layer inside it.')
+    return {
+      notice: 'Nothing is selected. Select a frame with a Motion timeline, or a layer inside it.',
+      targets: [],
+    }
   }
-  const frames: FrameNode[] = []
+  const targets: Target[] = []
   const seen = new Set<string>()
   const problems: string[] = []
   for (const node of selection) {
@@ -431,15 +510,100 @@ function resolveFrame(): FrameNode {
     }
     if (seen.has(frame.id)) continue
     seen.add(frame.id)
-    frames.push(frame)
+    targets.push({ frame, source: node })
   }
-  if (frames.length > 1) {
-    throw new Error('Select a single frame. This step exports one frame at a time.')
+  if (targets.length === 0) {
+    return {
+      notice: problems[0] ?? 'No top-level frame found. The source must be a frame on the page or in a section.',
+      targets: [],
+    }
   }
-  if (frames.length === 0) {
-    throw new Error(problems[0] ?? 'No top-level frame found. The source must be a frame on the page or in a section.')
+  const unique = [...new Set(problems)]
+  return { notice: unique.length > 0 ? unique.join('\n') : null, targets }
+}
+
+function inspect(target: Target): Inspection {
+  const name = layerName(target.frame)
+  const scales = readScales(target.source, target.frame)
+  const empty: Inspection = {
+    report: { name, duration: null, scales: scales.rows, scaleError: scales.error, issue: null, notes: [] },
+    plans: [],
   }
-  return frames[0]
+  if (target.frame.timelines.length === 0) {
+    empty.report.issue = `Frame "${name}" has no Motion timeline.`
+    return empty
+  }
+  if (target.frame.timelines.length > 1) {
+    empty.report.issue = `Frame "${name}" has ${target.frame.timelines.length} timelines. Export one timeline at a time.`
+    return empty
+  }
+  const duration = target.frame.timelines[0].duration
+  if (!Number.isFinite(duration) || duration <= 0) {
+    empty.report.issue = `Frame "${name}" has a timeline duration of ${duration}s. Nothing to export.`
+    return empty
+  }
+  const scan: Scan = { plans: [], notes: [], sawManual: false }
+  walk(target.frame, (node, indexPath, label) => {
+    const channels = readChannels(node.animations, label, scan)
+    if (channels) scan.plans.push({ indexPath, label, channels })
+  })
+  empty.report.duration = duration
+  empty.report.notes = scan.notes
+  empty.plans = scan.plans
+  if (!scan.sawManual) {
+    empty.report.issue = `Frame "${name}" has a Motion timeline but no manual tracks.`
+    return empty
+  }
+  if (scan.plans.length === 0) {
+    empty.report.issue = `Frame "${name}" has no position, rotation, size, opacity, or solid color tracks.`
+  }
+  return empty
+}
+
+function readScales(node: SceneNode, frame: FrameNode): { rows: ScaleRow[]; error: string | null } {
+  const own = pngRows(node, frame)
+  if (own.error) return { rows: [], error: own.error }
+  if (own.rows.length > 0) return { rows: own.rows, error: null }
+  if (node.id !== frame.id) {
+    const parent = pngRows(frame, frame)
+    if (parent.error) return { rows: [], error: parent.error }
+    if (parent.rows.length > 0) return { rows: parent.rows, error: null }
+  }
+  return { rows: [{ ...DEFAULT_ROW }], error: null }
+}
+
+function pngRows(node: SceneNode, frame: FrameNode): { rows: ScaleRow[]; error: string | null } {
+  if (!('exportSettings' in node)) return { rows: [], error: null }
+  const rows: ScaleRow[] = []
+  for (const setting of node.exportSettings) {
+    if (setting.format !== 'PNG') continue
+    const scale = scaleOf(setting.constraint, frame, layerName(frame))
+    if (typeof scale !== 'number') return { rows: [], error: scale }
+    rows.push({ format: 'PNG', scale, suffix: setting.suffix ?? '' })
+  }
+  return { rows, error: null }
+}
+
+function scaleOf(
+  constraint: ExportSettingsConstraints | undefined,
+  frame: FrameNode,
+  name: string,
+): number | string {
+  if (!constraint || constraint.type === 'SCALE') {
+    const value = constraint?.value ?? 1
+    if (!Number.isFinite(value) || value <= 0) return `Frame "${name}" has a scale of ${value}. Scale must be greater than 0.`
+    return value
+  }
+  const edge = constraint.type === 'WIDTH' ? frame.width : frame.height
+  const side = constraint.type === 'WIDTH' ? 'width' : 'height'
+  if (!Number.isFinite(edge) || edge <= 0) {
+    return `Frame "${name}" cannot convert a ${side} of ${constraint.value}px because its ${side} is ${edge}.`
+  }
+  const value = constraint.value / edge
+  if (!Number.isFinite(value) || value <= 0) {
+    return `Frame "${name}" has a ${side} export of ${constraint.value}px that is not a positive scale.`
+  }
+  return value
 }
 
 function topLevelFrame(node: SceneNode): FrameNode | undefined {
@@ -492,11 +656,6 @@ function walk(
   }
 }
 
-function fileStem(name: string): string {
-  const stem = name.replace(/[\\/:*?"<>|]/g, '_').trim()
-  return stem.length > 0 ? stem : 'frame'
-}
-
 function layerName(node: { name: string }): string {
   return node.name.replace(/\s+/g, ' ')
 }
@@ -507,8 +666,11 @@ function seconds(value: number): string {
 }
 
 interface DebugFrame {
+  board: string
   index: number
   time: number
+  fps: number
+  scale: number
   name: string
   nodes: DebugNode[]
 }
@@ -550,15 +712,21 @@ interface DebugPaint {
 
 const DEBUG_HEADER = `// MotionSeq debug log.
 // Produced when Debug is checked. One JSON array, in export order.
-// Item i is frame i (from 0). Numbers are raw samples and read-backs, not rounded.
+// One object per exported image, in export order. Numbers are raw samples and read-backs, not rounded.
 // Only layers that were written this frame are listed. Skipped tracks stay in the plugin status text.
 //
+// board
+//     Top-level frame name.
 // index
-//     Frame index, from 0.
+//     Frame index on that timeline, from 0.
 // time
 //     Sample time in seconds. Equal to index / fps, and less than the timeline duration.
+// fps
+//     Frame rate of this export row.
+// scale
+//     SCALE constraint of this export row.
 // name
-//     PNG file name for this frame.
+//     Path of this PNG inside the zip.
 // nodes[].label
 //     Layer path. A same-named sibling is marked with #index.
 // nodes[].rest
