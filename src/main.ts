@@ -1,8 +1,8 @@
-import type { CancelRequest, ExportRequest } from './lib/messages'
-import { ExportCancelledError, exportSelection, removeActiveClone } from './lib/sequence'
+import type { CancelRequest, ExportRequest, SummaryMessage } from './lib/messages'
+import { ExportCancelledError, exportSelection, removeActiveClone, selectionSummary } from './lib/sequence'
 
 const uiWidth = 480
-const uiHeight = 156
+const uiHeight = 48
 
 figma.showUI(__html__, {
   width: uiWidth,
@@ -13,6 +13,21 @@ figma.showUI(__html__, {
 
 let exporting = false
 let cancelExport = false
+let lastKey: string | null = null
+
+function selectionKey(): string {
+  return figma.currentPage.selection.map((node) => node.id).join('\n')
+}
+
+function publish(): void {
+  if (exporting) return
+  const key = selectionKey()
+  if (key === lastKey) return
+  lastKey = key
+  const summary = selectionSummary()
+  const message: SummaryMessage = { type: 'summary', frames: summary.frames, images: summary.images }
+  figma.ui.postMessage(message)
+}
 
 function messageType(message: unknown): string | null {
   if (typeof message !== 'object' || message === null || !('type' in message)) return null
@@ -55,6 +70,10 @@ async function startExport(debug: boolean): Promise<void> {
   } finally {
     exporting = false
     cancelExport = false
+    if (selectionKey() !== lastKey) {
+      lastKey = null
+      publish()
+    }
   }
 }
 
@@ -76,3 +95,9 @@ figma.ui.onmessage = (message: unknown) => {
 figma.on('close', () => {
   removeActiveClone()
 })
+
+figma.on('selectionchange', () => {
+  publish()
+})
+
+publish()

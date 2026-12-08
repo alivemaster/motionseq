@@ -72,6 +72,23 @@ interface PreparedNode {
 
 let activeClone: FrameNode | null = null
 
+const SCALES = 1
+
+export function selectionSummary(): { frames: number; images: number } {
+  const none = { frames: 0, images: 0 }
+  let frame: FrameNode
+  try {
+    frame = resolveFrame()
+  } catch {
+    return none
+  }
+  if (frame.timelines.length !== 1) return none
+  const duration = frame.timelines[0].duration
+  if (!Number.isFinite(duration) || duration <= 0) return none
+  const frames = sampleTimes(duration, FPS).length
+  return { frames, images: frames * SCALES }
+}
+
 export function removeActiveClone(): void {
   const clone = activeClone
   activeClone = null

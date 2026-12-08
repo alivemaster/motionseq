@@ -58,11 +58,11 @@ const uiPlugin: esbuild.Plugin = {
 }
 
 const sandboxOptions: esbuild.BuildOptions = {
-  entryPoints: ['src/index.ts'],
+  entryPoints: ['src/main.ts'],
   bundle: true,
   format: 'iife',
   target: 'es2020',
-  outfile: 'dist/index.js',
+  outfile: 'dist/main.js',
   logLevel: 'info',
 }
 
