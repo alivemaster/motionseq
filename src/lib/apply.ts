@@ -7,6 +7,15 @@ export interface RestPose {
   aspect: Vector | null
 }
 
+export interface EffectWrite {
+  index: number
+  offsetX?: number
+  offsetY?: number
+  radius?: number
+  spread?: number
+  color?: RGBA
+}
+
 export interface FrameWrite {
   translation?: Vector
   rotation?: number
@@ -15,6 +24,25 @@ export interface FrameWrite {
   opacity?: number
   fills?: { index: number; color: RGBA }[]
   strokes?: { index: number; color: RGBA }[]
+  cornerRadius?: number
+  topLeftRadius?: number
+  topRightRadius?: number
+  bottomLeftRadius?: number
+  bottomRightRadius?: number
+  strokeWeight?: number
+  strokeTopWeight?: number
+  strokeBottomWeight?: number
+  strokeLeftWeight?: number
+  strokeRightWeight?: number
+  itemSpacing?: number
+  counterAxisSpacing?: number
+  paddingLeft?: number
+  paddingRight?: number
+  paddingTop?: number
+  paddingBottom?: number
+  gridRowGap?: number
+  gridColumnGap?: number
+  effects?: EffectWrite[]
 }
 
 const MIN_SIZE = 0.01
@@ -54,6 +82,10 @@ export function applyFrame(node: SceneNode, rest: RestPose | undefined, write: F
   }
   for (const fill of write.fills ?? []) writePaint(node, 'fills', fill.index, fill.color, where)
   for (const stroke of write.strokes ?? []) writePaint(node, 'strokes', stroke.index, stroke.color, where)
+  writeCorners(node, write, where)
+  writeStrokes(node, write, where)
+  writeLayout(node, write, where)
+  writeEffects(node, write.effects, where)
 }
 
 // Translation moves the top-left. Motion's default anchor is the center, and
@@ -94,6 +126,171 @@ export function wrapRotation(degrees: number): number {
   if (value < -180) value += 360
   if (value > 180) value -= 360
   return value === 0 ? 0 : value
+}
+
+function writeCorners(node: SceneNode, write: FrameWrite, where: string): void {
+  // Uniform radius sets every corner. A per-corner sample then overrides that corner.
+  if (write.cornerRadius !== undefined) {
+    // cornerSmoothing is the writable corner mixin. Connectors and shape-with-text only expose a readonly radius.
+    if (!('cornerSmoothing' in node)) throw new Error(`${where} cannot take corner radius.`)
+    node.cornerRadius = clampMinZero(write.cornerRadius, `${where} corner radius`)
+  }
+  if (write.topLeftRadius !== undefined) {
+    if (!('topLeftRadius' in node)) throw new Error(`${where} cannot take a top left radius.`)
+    node.topLeftRadius = clampMinZero(write.topLeftRadius, `${where} top left radius`)
+  }
+  if (write.topRightRadius !== undefined) {
+    if (!('topRightRadius' in node)) throw new Error(`${where} cannot take a top right radius.`)
+    node.topRightRadius = clampMinZero(write.topRightRadius, `${where} top right radius`)
+  }
+  if (write.bottomLeftRadius !== undefined) {
+    if (!('bottomLeftRadius' in node)) throw new Error(`${where} cannot take a bottom left radius.`)
+    node.bottomLeftRadius = clampMinZero(write.bottomLeftRadius, `${where} bottom left radius`)
+  }
+  if (write.bottomRightRadius !== undefined) {
+    if (!('bottomRightRadius' in node)) throw new Error(`${where} cannot take a bottom right radius.`)
+    node.bottomRightRadius = clampMinZero(write.bottomRightRadius, `${where} bottom right radius`)
+  }
+}
+
+function writeStrokes(node: SceneNode, write: FrameWrite, where: string): void {
+  if (write.strokeWeight !== undefined) {
+    if (!('strokeWeight' in node)) throw new Error(`${where} cannot take stroke weight.`)
+    node.strokeWeight = clampMinZero(write.strokeWeight, `${where} stroke weight`)
+  }
+  if (write.strokeTopWeight !== undefined) {
+    if (!('strokeTopWeight' in node)) throw new Error(`${where} cannot take a top stroke weight.`)
+    node.strokeTopWeight = clampMinZero(write.strokeTopWeight, `${where} top stroke weight`)
+  }
+  if (write.strokeBottomWeight !== undefined) {
+    if (!('strokeBottomWeight' in node)) throw new Error(`${where} cannot take a bottom stroke weight.`)
+    node.strokeBottomWeight = clampMinZero(write.strokeBottomWeight, `${where} bottom stroke weight`)
+  }
+  if (write.strokeLeftWeight !== undefined) {
+    if (!('strokeLeftWeight' in node)) throw new Error(`${where} cannot take a left stroke weight.`)
+    node.strokeLeftWeight = clampMinZero(write.strokeLeftWeight, `${where} left stroke weight`)
+  }
+  if (write.strokeRightWeight !== undefined) {
+    if (!('strokeRightWeight' in node)) throw new Error(`${where} cannot take a right stroke weight.`)
+    node.strokeRightWeight = clampMinZero(write.strokeRightWeight, `${where} right stroke weight`)
+  }
+}
+
+function writeLayout(node: SceneNode, write: FrameWrite, where: string): void {
+  const spacing =
+    write.itemSpacing !== undefined ||
+    write.counterAxisSpacing !== undefined ||
+    write.paddingLeft !== undefined ||
+    write.paddingRight !== undefined ||
+    write.paddingTop !== undefined ||
+    write.paddingBottom !== undefined ||
+    write.gridRowGap !== undefined ||
+    write.gridColumnGap !== undefined
+  if (!spacing) return
+  if (!('layoutMode' in node)) throw new Error(`${where} cannot take auto-layout spacing.`)
+  const mode = node.layoutMode
+  if (write.itemSpacing !== undefined) {
+    if (mode !== 'HORIZONTAL' && mode !== 'VERTICAL') {
+      throw new Error(`${where} item spacing only applies to a horizontal or vertical auto-layout frame.`)
+    }
+    node.itemSpacing = finiteNumber(write.itemSpacing, `${where} item spacing`)
+  }
+  if (write.counterAxisSpacing !== undefined) {
+    if ((mode !== 'HORIZONTAL' && mode !== 'VERTICAL') || node.layoutWrap !== 'WRAP') {
+      throw new Error(`${where} counter-axis spacing only applies to a wrapping auto-layout frame.`)
+    }
+    node.counterAxisSpacing = clampMinZero(write.counterAxisSpacing, `${where} counter-axis spacing`)
+  }
+  if (
+    write.paddingLeft !== undefined ||
+    write.paddingRight !== undefined ||
+    write.paddingTop !== undefined ||
+    write.paddingBottom !== undefined
+  ) {
+    if (mode === 'NONE') throw new Error(`${where} padding only applies to an auto-layout frame.`)
+    if (write.paddingLeft !== undefined) node.paddingLeft = clampMinZero(write.paddingLeft, `${where} padding left`)
+    if (write.paddingRight !== undefined) {
+      node.paddingRight = clampMinZero(write.paddingRight, `${where} padding right`)
+    }
+    if (write.paddingTop !== undefined) node.paddingTop = clampMinZero(write.paddingTop, `${where} padding top`)
+    if (write.paddingBottom !== undefined) {
+      node.paddingBottom = clampMinZero(write.paddingBottom, `${where} padding bottom`)
+    }
+  }
+  if (write.gridRowGap !== undefined || write.gridColumnGap !== undefined) {
+    if (mode !== 'GRID') throw new Error(`${where} grid gap only applies to a grid auto-layout frame.`)
+    if (write.gridRowGap !== undefined) node.gridRowGap = clampMinZero(write.gridRowGap, `${where} grid row gap`)
+    if (write.gridColumnGap !== undefined) {
+      node.gridColumnGap = clampMinZero(write.gridColumnGap, `${where} grid column gap`)
+    }
+  }
+}
+
+function writeEffects(node: SceneNode, writes: EffectWrite[] | undefined, where: string): void {
+  if (!writes || writes.length === 0) return
+  if (!('effects' in node)) throw new Error(`${where} has no effects.`)
+  const next = node.effects.slice()
+  for (const write of writes) {
+    const effect = next[write.index]
+    if (!effect) throw new Error(`${where} has no effects[${write.index}].`)
+    next[write.index] = patchEffect(effect, write, where)
+  }
+  node.effects = next
+}
+
+function patchEffect(effect: Effect, write: EffectWrite, where: string): Effect {
+  const label = `${where} effects[${write.index}]`
+  if (effect.type === 'DROP_SHADOW' || effect.type === 'INNER_SHADOW') return patchShadow(effect, write, label)
+  if (effect.type === 'LAYER_BLUR' || effect.type === 'BACKGROUND_BLUR') return patchBlur(effect, write, label)
+  throw new Error(`${label} is ${effect.type}. This step only writes drop shadow, inner shadow, and normal blur.`)
+}
+
+function patchShadow(
+  effect: DropShadowEffect | InnerShadowEffect,
+  write: EffectWrite,
+  label: string,
+): DropShadowEffect | InnerShadowEffect {
+  const rest = withoutBindings(effect)
+  return {
+    ...rest,
+    offset: {
+      x: write.offsetX !== undefined ? finiteNumber(write.offsetX, `${label} offset x`) : effect.offset.x,
+      y: write.offsetY !== undefined ? finiteNumber(write.offsetY, `${label} offset y`) : effect.offset.y,
+    },
+    radius: write.radius !== undefined ? clampMinZero(write.radius, `${label} radius`) : effect.radius,
+    color: write.color ? plainColor(write.color, `${label} color`) : effect.color,
+    ...(write.spread !== undefined ? { spread: finiteNumber(write.spread, `${label} spread`) } : {}),
+  }
+}
+
+function patchBlur(effect: BlurEffect, write: EffectWrite, label: string): BlurEffect {
+  if (effect.blurType === 'PROGRESSIVE') {
+    throw new Error(`${label} is a progressive blur. This step only writes a normal blur radius.`)
+  }
+  if (write.offsetX !== undefined || write.offsetY !== undefined || write.spread !== undefined || write.color) {
+    throw new Error(`${label} is a ${effect.type} and cannot take shadow fields.`)
+  }
+  const rest = withoutBindings(effect)
+  return {
+    ...rest,
+    blurType: 'NORMAL',
+    radius: write.radius !== undefined ? clampMinZero(write.radius, `${label} radius`) : effect.radius,
+  }
+}
+
+function withoutBindings<T extends { boundVariables?: unknown }>(effect: T): Omit<T, 'boundVariables'> {
+  const rest = { ...effect }
+  delete rest.boundVariables
+  return rest
+}
+
+function plainColor(color: RGBA, where: string): RGBA {
+  return {
+    r: clampUnit(color.r, where),
+    g: clampUnit(color.g, where),
+    b: clampUnit(color.b, where),
+    a: clampUnit(color.a, where),
+  }
 }
 
 function writePaint(
@@ -162,5 +359,16 @@ function clampUnit(value: number, where: string): number {
   if (!Number.isFinite(value)) throw new Error(`${where} is ${String(value)}.`)
   if (value < 0) return 0
   if (value > 1) return 1
+  return value
+}
+
+function clampMinZero(value: number, where: string): number {
+  if (!Number.isFinite(value)) throw new Error(`${where} is ${String(value)}.`)
+  if (value < 0) return 0
+  return value
+}
+
+function finiteNumber(value: number, where: string): number {
+  if (!Number.isFinite(value)) throw new Error(`${where} is ${String(value)}.`)
   return value
 }

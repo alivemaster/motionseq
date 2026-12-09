@@ -1,4 +1,4 @@
-import { applyFrame, readRest, type FrameWrite, type RestPose } from './apply'
+import { applyFrame, readRest, type EffectWrite, type FrameWrite, type RestPose } from './apply'
 import { assertEasingSupported, expectColor, expectFloat, expectVector, sampleBinding, sampleTimes } from './interpolate'
 import type { ExportItem, ExportRequest, FrameReport, ScaleRow, SummaryMessage } from './messages'
 import { fileName, foldersFor, itemFromScale, resolvedPrefix, skipReason, zipNameFor, zipPath } from './names'
@@ -46,8 +46,59 @@ interface Channels {
   width?: KeyframeBinding
   height?: KeyframeBinding
   opacity?: KeyframeBinding
+  cornerRadius?: KeyframeBinding
+  topLeftRadius?: KeyframeBinding
+  topRightRadius?: KeyframeBinding
+  bottomLeftRadius?: KeyframeBinding
+  bottomRightRadius?: KeyframeBinding
+  strokeWeight?: KeyframeBinding
+  strokeTopWeight?: KeyframeBinding
+  strokeBottomWeight?: KeyframeBinding
+  strokeLeftWeight?: KeyframeBinding
+  strokeRightWeight?: KeyframeBinding
+  itemSpacing?: KeyframeBinding
+  counterAxisSpacing?: KeyframeBinding
+  paddingLeft?: KeyframeBinding
+  paddingRight?: KeyframeBinding
+  paddingTop?: KeyframeBinding
+  paddingBottom?: KeyframeBinding
+  gridRowGap?: KeyframeBinding
+  gridColumnGap?: KeyframeBinding
   fills: PaintChannel[]
   strokes: PaintChannel[]
+  effects: EffectChannel[]
+}
+
+type FloatChannel = Exclude<keyof Channels, 'fills' | 'strokes' | 'effects' | 'translationX' | 'translationY' | 'translationXY' | 'rotation' | 'width' | 'height' | 'opacity'>
+
+const FLOAT_FIELDS: Partial<Record<KeyframePropertyFieldName, FloatChannel>> = {
+  CORNER_RADIUS: 'cornerRadius',
+  RECTANGLE_TOP_LEFT_CORNER_RADIUS: 'topLeftRadius',
+  RECTANGLE_TOP_RIGHT_CORNER_RADIUS: 'topRightRadius',
+  RECTANGLE_BOTTOM_LEFT_CORNER_RADIUS: 'bottomLeftRadius',
+  RECTANGLE_BOTTOM_RIGHT_CORNER_RADIUS: 'bottomRightRadius',
+  STROKE_WEIGHT: 'strokeWeight',
+  BORDER_TOP_WEIGHT: 'strokeTopWeight',
+  BORDER_BOTTOM_WEIGHT: 'strokeBottomWeight',
+  BORDER_LEFT_WEIGHT: 'strokeLeftWeight',
+  BORDER_RIGHT_WEIGHT: 'strokeRightWeight',
+  STACK_SPACING: 'itemSpacing',
+  STACK_COUNTER_SPACING: 'counterAxisSpacing',
+  STACK_PADDING_LEFT: 'paddingLeft',
+  STACK_PADDING_TOP: 'paddingTop',
+  STACK_PADDING_RIGHT: 'paddingRight',
+  STACK_PADDING_BOTTOM: 'paddingBottom',
+  GRID_ROW_GAP: 'gridRowGap',
+  GRID_COLUMN_GAP: 'gridColumnGap',
+}
+
+interface EffectChannel {
+  index: number
+  offsetX?: KeyframeBinding
+  offsetY?: KeyframeBinding
+  radius?: KeyframeBinding
+  spread?: KeyframeBinding
+  color?: KeyframeBinding
 }
 
 interface PaintChannel {
@@ -200,6 +251,7 @@ async function exportBoard(
     clone.y = frame.y
 
     const prepared = pair(clone, board.plans)
+    await detachEffectStyles(prepared)
     for (const run of board.runs) {
       const prefix = resolvedPrefix(run.item.prefix, frame.name)
       for (let frameIndex = 0; frameIndex < run.times.length; frameIndex += 1) {
@@ -311,8 +363,52 @@ function applyAt(item: PreparedNode, time: number): FrameWrite {
       ),
     }))
   }
+  for (const field of Object.keys(FLOAT_FIELDS) as KeyframePropertyFieldName[]) {
+    const key = FLOAT_FIELDS[field]
+    if (!key) continue
+    const binding = channels[key]
+    if (!binding) continue
+    write[key] = expectFloat(sampleBinding(binding, time, `${label} ${field}`), `${label} ${field}`)
+  }
+  if (channels.effects.length > 0) write.effects = channels.effects.map((effect) => sampleEffect(effect, time, label))
   applyFrame(item.node, item.rest, write, label)
   return write
+}
+
+function sampleEffect(effect: EffectChannel, time: number, label: string): EffectWrite {
+  const where = `${label} effects[${effect.index}]`
+  const write: EffectWrite = { index: effect.index }
+  if (effect.offsetX) {
+    write.offsetX = expectFloat(sampleBinding(effect.offsetX, time, `${where}.OFFSET_X`), `${where}.OFFSET_X`)
+  }
+  if (effect.offsetY) {
+    write.offsetY = expectFloat(sampleBinding(effect.offsetY, time, `${where}.OFFSET_Y`), `${where}.OFFSET_Y`)
+  }
+  if (effect.radius) {
+    write.radius = expectFloat(sampleBinding(effect.radius, time, `${where}.RADIUS`), `${where}.RADIUS`)
+  }
+  if (effect.spread) {
+    write.spread = expectFloat(sampleBinding(effect.spread, time, `${where}.SPREAD`), `${where}.SPREAD`)
+  }
+  if (effect.color) {
+    write.color = expectColor(sampleBinding(effect.color, time, `${where}.COLOR`), `${where}.COLOR`)
+  }
+  return write
+}
+
+async function detachEffectStyles(nodes: PreparedNode[]): Promise<void> {
+  for (const item of nodes) {
+    if (item.channels.effects.length === 0) continue
+    const node = item.node
+    if (!('effectStyleId' in node)) continue
+    if (node.effectStyleId === '') continue
+    try {
+      await node.setEffectStyleIdAsync('')
+    } catch (error) {
+      const text = error instanceof Error ? error.message : String(error)
+      throw new Error(`Could not detach the effect style on ${item.label}: ${text}`)
+    }
+  }
 }
 
 function pair(clone: FrameNode, plans: Plan[]): PreparedNode[] {
@@ -340,8 +436,8 @@ function pair(clone: FrameNode, plans: Plan[]): PreparedNode[] {
   })
 }
 
-function readChannels(animations: Animations, label: string, scan: Scan): Channels | null {
-  const channels: Channels = { fills: [], strokes: [] }
+function readChannels(node: SceneNode, animations: Animations, label: string, scan: Scan): Channels | null {
+  const channels: Channels = { fills: [], strokes: [], effects: [] }
   let supported = false
   for (const key of Object.keys(animations)) {
     if (RESERVED.has(key)) continue
@@ -390,13 +486,21 @@ function readChannels(animations: Animations, label: string, scan: Scan): Channe
         channels.opacity = binding
         supported = true
         break
-      default:
+      default: {
+        const floatKey = FLOAT_FIELDS[field]
+        if (floatKey) {
+          assertTracks(binding, where)
+          channels[floatKey] = binding
+          supported = true
+          break
+        }
         scan.notes.push(`Skipped ${field} on ${label}.`)
+      }
     }
   }
   supported = collectPaints(animations.fills, 'fills', channels.fills, label, scan) || supported
   supported = collectPaints(animations.strokes, 'strokes', channels.strokes, label, scan) || supported
-  noteEffects(animations.effects, label, scan)
+  supported = collectEffects(node, animations.effects, channels.effects, label, scan) || supported
   return supported ? channels : null
 }
 
@@ -436,10 +540,22 @@ function collectPaints(
   return supported
 }
 
-function noteEffects(effects: Animations['effects'], label: string, scan: Scan): void {
-  if (!effects) return
+const SHADOW_FIELDS = new Set<EffectKeyframeFieldName>(['OFFSET_X', 'OFFSET_Y', 'RADIUS', 'SPREAD', 'COLOR'])
+
+function collectEffects(
+  node: SceneNode,
+  effects: Animations['effects'],
+  into: EffectChannel[],
+  label: string,
+  scan: Scan,
+): boolean {
+  if (!effects) return false
+  const nodeEffects = 'effects' in node ? node.effects : undefined
+  let supported = false
   for (const [index, effect] of Object.entries(effects)) {
     if (!effect) continue
+    const channel: EffectChannel = { index: Number(index) }
+    let accepted = false
     for (const field of Object.keys(effect)) {
       if (field === 'properties') {
         const properties = effect.properties
@@ -455,9 +571,59 @@ function noteEffects(effects: Animations['effects'], label: string, scan: Scan):
       const binding = effect[field as EffectKeyframeFieldName]
       if (!binding || binding.tracks.length === 0) continue
       scan.sawManual = true
-      scan.notes.push(`Skipped effects[${index}].${field} on ${label}.`)
+      if (hasText(binding)) {
+        scan.notes.push(`Skipped text track effects[${index}].${field} on ${label}.`)
+        continue
+      }
+      const target = nodeEffects?.[Number(index)]
+      if (!nodeEffects) throw new Error(`${label} has no effects.`)
+      if (!target) throw new Error(`${label} has no effects[${index}].`)
+      if (!effectFieldAccepted(target, field)) {
+        scan.notes.push(effectSkipNote(target, field, index, label))
+        continue
+      }
+      const where = `${label} effects[${index}].${field}`
+      assertTracks(binding, where)
+      assignEffectField(channel, field, binding)
+      accepted = true
+    }
+    if (accepted) {
+      into.push(channel)
+      supported = true
     }
   }
+  return supported
+}
+
+function effectFieldAccepted(effect: Effect, field: string): field is 'OFFSET_X' | 'OFFSET_Y' | 'RADIUS' | 'SPREAD' | 'COLOR' {
+  if (effect.type === 'DROP_SHADOW' || effect.type === 'INNER_SHADOW') return SHADOW_FIELDS.has(field as EffectKeyframeFieldName)
+  if (effect.type === 'LAYER_BLUR' || effect.type === 'BACKGROUND_BLUR') {
+    return field === 'RADIUS' && effect.blurType !== 'PROGRESSIVE'
+  }
+  return false
+}
+
+function effectSkipNote(effect: Effect, field: string, index: string, label: string): string {
+  if (
+    (effect.type === 'LAYER_BLUR' || effect.type === 'BACKGROUND_BLUR') &&
+    effect.blurType === 'PROGRESSIVE' &&
+    field === 'RADIUS'
+  ) {
+    return `Skipped progressive blur effects[${index}].RADIUS on ${label}.`
+  }
+  return `Skipped effects[${index}].${field} on ${label}.`
+}
+
+function assignEffectField(
+  channel: EffectChannel,
+  field: 'OFFSET_X' | 'OFFSET_Y' | 'RADIUS' | 'SPREAD' | 'COLOR',
+  binding: KeyframeBinding,
+): void {
+  if (field === 'OFFSET_X') channel.offsetX = binding
+  else if (field === 'OFFSET_Y') channel.offsetY = binding
+  else if (field === 'RADIUS') channel.radius = binding
+  else if (field === 'SPREAD') channel.spread = binding
+  else channel.color = binding
 }
 
 function assertTracks(binding: KeyframeBinding, where: string): void {
@@ -544,7 +710,7 @@ function inspect(target: Target): Inspection {
   }
   const scan: Scan = { plans: [], notes: [], sawManual: false }
   walk(target.frame, (node, indexPath, label) => {
-    const channels = readChannels(node.animations, label, scan)
+    const channels = readChannels(node, node.animations, label, scan)
     if (channels) scan.plans.push({ indexPath, label, channels })
   })
   empty.report.duration = duration
@@ -555,7 +721,7 @@ function inspect(target: Target): Inspection {
     return empty
   }
   if (scan.plans.length === 0) {
-    empty.report.issue = `Frame "${name}" has no position, rotation, size, opacity, or solid color tracks.`
+    empty.report.issue = `Frame "${name}" has no position, rotation, size, opacity, color, corner, stroke, spacing, shadow, or blur tracks.`
   }
   return empty
 }
@@ -702,6 +868,37 @@ interface DebugPose {
   renderBounds?: { x: number; y: number; width: number; height: number } | null
   fills?: DebugPaint[] | 'mixed'
   strokes?: DebugPaint[] | 'mixed'
+  cornerRadius?: number | 'mixed'
+  topLeftRadius?: number
+  topRightRadius?: number
+  bottomLeftRadius?: number
+  bottomRightRadius?: number
+  strokeWeight?: number | 'mixed'
+  strokeTopWeight?: number
+  strokeBottomWeight?: number
+  strokeLeftWeight?: number
+  strokeRightWeight?: number
+  layoutMode?: 'HORIZONTAL' | 'VERTICAL' | 'GRID'
+  layoutWrap?: 'NO_WRAP' | 'WRAP'
+  itemSpacing?: number
+  counterAxisSpacing?: number | null
+  paddingLeft?: number
+  paddingRight?: number
+  paddingTop?: number
+  paddingBottom?: number
+  gridRowGap?: number
+  gridColumnGap?: number
+  effects?: DebugEffect[]
+}
+
+interface DebugEffect {
+  type: string
+  visible?: boolean
+  blurType?: string
+  offset?: { x: number; y: number }
+  radius?: number
+  spread?: number
+  color?: RGBA
 }
 
 interface DebugPaint {
@@ -744,6 +941,18 @@ const DEBUG_HEADER = `// MotionSeq debug log.
 //     opacity: 0-1.
 //     fills, strokes: solid paints. index is the paints array index. color r/g/b/a are 0-1.
 //         RGB is written to paint.color. A is written to paint.opacity.
+//     cornerRadius and the four corner radii: sampled radii. cornerRadius is written first and sets every corner.
+//         A per-corner value then overrides that corner. Values below 0 are clamped to 0 on write.
+//     strokeWeight and the four side weights: same order as radii. Values below 0 are clamped to 0.
+//     itemSpacing: auto-layout gap on a horizontal or vertical frame. Negative values are kept.
+//     counterAxisSpacing: gap between wrapped tracks. Only written on a wrapping horizontal or vertical frame.
+//         Values below 0 are clamped to 0.
+//     paddingLeft, paddingRight, paddingTop, paddingBottom: auto-layout padding, including grids.
+//         Values below 0 are clamped to 0.
+//     gridRowGap, gridColumnGap: only written when layoutMode is GRID. Values below 0 are clamped to 0.
+//     effects: one entry per animated effect index.
+//         offsetX, offsetY: shadow offset in pixels. radius: shadow or normal blur radius, clamped to 0.
+//         spread: shadow spread, negative allowed. color r/g/b/a are written to effect.color and clamped to 0-1.
 // nodes[].pose
 //     Properties read back from the temporary copy after the write and after exportAsync.
 //     These are the static values the PNG used. Opacity and color channels are clamped to 0-1.
@@ -753,7 +962,13 @@ const DEBUG_HEADER = `// MotionSeq debug log.
 //     parentLayout: the parent's layoutMode, or null when the parent is not an auto-layout frame.
 //     renderBounds: absoluteRenderBounds, or null when the node has no pixels. Omitted when the node has no such field.
 //     fills, strokes: paints read back. color.a is paint.opacity. A non-solid paint records type and visible only.
-//         fills is "mixed" when the node reported mixed fills. Omitted when the node has no such field.`
+//         fills is "mixed" when the node reported mixed fills. Omitted when the node has no such field.
+//     cornerRadius: number, or "mixed" when the corners differ. The four corner radii follow when the node has them.
+//     strokeWeight: number, or "mixed" when the sides differ. The four side weights follow when the node has them.
+//     layoutMode, layoutWrap, itemSpacing, counterAxisSpacing, padding, grid gaps:
+//         Read back only when that auto-layout field applies. Omitted otherwise.
+//     effects: type and visible. Shadows include offset, radius, spread, and color. Blurs include blurType and radius.
+//         Other effect types include radius when they have one.`
 
 function debugText(frames: DebugFrame[]): string {
   return `${DEBUG_HEADER}\n${JSON.stringify(frames, null, 2)}\n`
@@ -780,19 +995,57 @@ function copyRest(rest: RestPose): NonNullable<DebugNode['rest']> {
   }
 }
 
+const WRITE_NUMBERS = [
+  'rotation',
+  'width',
+  'height',
+  'opacity',
+  'cornerRadius',
+  'topLeftRadius',
+  'topRightRadius',
+  'bottomLeftRadius',
+  'bottomRightRadius',
+  'strokeWeight',
+  'strokeTopWeight',
+  'strokeBottomWeight',
+  'strokeLeftWeight',
+  'strokeRightWeight',
+  'itemSpacing',
+  'counterAxisSpacing',
+  'paddingLeft',
+  'paddingRight',
+  'paddingTop',
+  'paddingBottom',
+  'gridRowGap',
+  'gridColumnGap',
+] as const
+
 function copyWrite(write: FrameWrite): FrameWrite {
-  return {
+  const copy: FrameWrite = {
     ...(write.translation ? { translation: { x: write.translation.x, y: write.translation.y } } : {}),
-    ...(write.rotation !== undefined ? { rotation: write.rotation } : {}),
-    ...(write.width !== undefined ? { width: write.width } : {}),
-    ...(write.height !== undefined ? { height: write.height } : {}),
-    ...(write.opacity !== undefined ? { opacity: write.opacity } : {}),
     ...(write.fills
       ? { fills: write.fills.map((fill) => ({ index: fill.index, color: { ...fill.color } })) }
       : {}),
     ...(write.strokes
       ? { strokes: write.strokes.map((stroke) => ({ index: stroke.index, color: { ...stroke.color } })) }
       : {}),
+    ...(write.effects ? { effects: write.effects.map(copyEffect) } : {}),
+  }
+  for (const key of WRITE_NUMBERS) {
+    const value = write[key]
+    if (value !== undefined) copy[key] = value
+  }
+  return copy
+}
+
+function copyEffect(effect: EffectWrite): EffectWrite {
+  return {
+    index: effect.index,
+    ...(effect.offsetX !== undefined ? { offsetX: effect.offsetX } : {}),
+    ...(effect.offsetY !== undefined ? { offsetY: effect.offsetY } : {}),
+    ...(effect.radius !== undefined ? { radius: effect.radius } : {}),
+    ...(effect.spread !== undefined ? { spread: effect.spread } : {}),
+    ...(effect.color ? { color: { ...effect.color } } : {}),
   }
 }
 
@@ -824,7 +1077,67 @@ function readPose(node: SceneNode): DebugPose {
     pose.fills = node.fills === figma.mixed ? 'mixed' : plainPaints(node.fills)
   }
   if ('strokes' in node) pose.strokes = plainPaints(node.strokes)
+  readCorners(node, pose)
+  readStrokeWeights(node, pose)
+  readLayout(node, pose)
+  if ('effects' in node) pose.effects = plainEffects(node.effects)
   return pose
+}
+
+function readCorners(node: SceneNode, pose: DebugPose): void {
+  if ('cornerRadius' in node) pose.cornerRadius = node.cornerRadius === figma.mixed ? 'mixed' : node.cornerRadius
+  if (!('topLeftRadius' in node)) return
+  pose.topLeftRadius = node.topLeftRadius
+  pose.topRightRadius = node.topRightRadius
+  pose.bottomLeftRadius = node.bottomLeftRadius
+  pose.bottomRightRadius = node.bottomRightRadius
+}
+
+function readStrokeWeights(node: SceneNode, pose: DebugPose): void {
+  if ('strokeWeight' in node) pose.strokeWeight = node.strokeWeight === figma.mixed ? 'mixed' : node.strokeWeight
+  if (!('strokeTopWeight' in node)) return
+  pose.strokeTopWeight = node.strokeTopWeight
+  pose.strokeBottomWeight = node.strokeBottomWeight
+  pose.strokeLeftWeight = node.strokeLeftWeight
+  pose.strokeRightWeight = node.strokeRightWeight
+}
+
+function readLayout(node: SceneNode, pose: DebugPose): void {
+  if (!('layoutMode' in node) || node.layoutMode === 'NONE') return
+  pose.layoutMode = node.layoutMode
+  pose.paddingLeft = node.paddingLeft
+  pose.paddingRight = node.paddingRight
+  pose.paddingTop = node.paddingTop
+  pose.paddingBottom = node.paddingBottom
+  if (node.layoutMode === 'GRID') {
+    pose.gridRowGap = node.gridRowGap
+    pose.gridColumnGap = node.gridColumnGap
+    return
+  }
+  pose.layoutWrap = node.layoutWrap
+  pose.itemSpacing = node.itemSpacing
+  if (node.layoutWrap === 'WRAP') pose.counterAxisSpacing = node.counterAxisSpacing
+}
+
+function plainEffects(effects: readonly Effect[]): DebugEffect[] {
+  return effects.map((effect) => {
+    const plain: DebugEffect = { type: effect.type }
+    if ('visible' in effect && typeof effect.visible === 'boolean') plain.visible = effect.visible
+    if (effect.type === 'DROP_SHADOW' || effect.type === 'INNER_SHADOW') {
+      plain.offset = { x: effect.offset.x, y: effect.offset.y }
+      plain.radius = effect.radius
+      if (effect.spread !== undefined) plain.spread = effect.spread
+      plain.color = { r: effect.color.r, g: effect.color.g, b: effect.color.b, a: effect.color.a }
+      return plain
+    }
+    if (effect.type === 'LAYER_BLUR' || effect.type === 'BACKGROUND_BLUR') {
+      plain.blurType = effect.blurType
+      plain.radius = effect.radius
+      return plain
+    }
+    if ('radius' in effect && typeof effect.radius === 'number') plain.radius = effect.radius
+    return plain
+  })
 }
 
 function plainPaints(paints: readonly Paint[]): DebugPaint[] {
