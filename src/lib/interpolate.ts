@@ -1,6 +1,15 @@
 // Sample a manual track at time t. Easing is the curve on the keyframe being arrived at.
 
-const SPRING = new Set(['GENTLE', 'QUICK', 'BOUNCY', 'SLOW', 'CUSTOM_SPRING'])
+// Prototype preset springs. Motion keeps bounce = 1 − damping ratio, and caps the ratio at 1.
+const SPRING_PRESET_PHYSICS = {
+  GENTLE: { mass: 1, stiffness: 100, damping: 15 },
+  QUICK: { mass: 1, stiffness: 300, damping: 20 },
+  BOUNCY: { mass: 1, stiffness: 600, damping: 15 },
+  SLOW: { mass: 1, stiffness: 80, damping: 20 },
+} as const
+
+// Position error left at the end of a segment. Figma's settle tolerance; the duration fit itself is not published.
+const SPRING_REST = 0.001
 
 // Prototype curves, used only when the keyframe does not carry easingFunctionCubicBezier.
 // Ease in/out are the prototype panel curves. The back curves are the cubic-bezier presets.
@@ -42,8 +51,9 @@ export function assertEasingSupported(easing: MotionEasing | VariableAlias, wher
   if (easing.type === 'VARIABLE_ALIAS') {
     throw new Error(`${where} uses a variable alias for easing. Export stopped.`)
   }
-  if (SPRING.has(easing.type)) {
-    throw new Error(`${where} uses spring easing (${easing.type}). Springs are not exported in this step.`)
+  if (isSpringType(easing.type)) {
+    assertSpring(easing, where)
+    return
   }
   if (easing.type === 'CUSTOM_CUBIC_BEZIER' && !easing.easingFunctionCubicBezier) {
     throw new Error(`${where} is a custom cubic bezier with no control points.`)
@@ -103,9 +113,74 @@ function sampleTrack(track: ManualKeyframeTrack, time: number, where: string): K
 function applyEasing(easing: MotionEasing | VariableAlias, u: number): number {
   assertEasingSupported(easing, 'Easing')
   if (easing.type === 'VARIABLE_ALIAS' || easing.type === 'HOLD') return 0
+  if (isSpringType(easing.type)) return springProgress(springBounce(easing), u)
   const bezier = easing.easingFunctionCubicBezier ?? PRESET_BEZIER[easing.type]
   if (!bezier) return u
   return cubicBezierY(clamp(u, 0, 1), bezier)
+}
+
+type SpringPreset = keyof typeof SPRING_PRESET_PHYSICS
+
+function isSpringType(type: string): type is SpringPreset | 'CUSTOM_SPRING' {
+  return type === 'CUSTOM_SPRING' || type in SPRING_PRESET_PHYSICS
+}
+
+function assertSpring(easing: MotionEasing, where: string): void {
+  const bounce = easing.easingFunctionSpring?.bounce
+  if (bounce === undefined) {
+    if (easing.type === 'CUSTOM_SPRING') throw new Error(`${where} is a custom spring with no bounce.`)
+    return
+  }
+  if (!Number.isFinite(bounce) || bounce < 0 || bounce > 1) {
+    throw new Error(`${where} has spring bounce ${bounce}, which must be from 0 to 1.`)
+  }
+}
+
+function springBounce(easing: MotionEasing): number {
+  const bounce = easing.easingFunctionSpring?.bounce
+  if (bounce !== undefined) return bounce
+  if (isSpringType(easing.type) && easing.type !== 'CUSTOM_SPRING') {
+    return bounceFromPhysics(SPRING_PRESET_PHYSICS[easing.type])
+  }
+  throw new Error('Custom spring is missing bounce.')
+}
+
+function bounceFromPhysics(spring: { mass: number; stiffness: number; damping: number }): number {
+  const ratio = spring.damping / (2 * Math.sqrt(spring.stiffness * spring.mass))
+  return 1 - Math.min(ratio, 1)
+}
+
+// Unit spring from 0 to 1, released from rest. Overshoot is not clamped.
+// Frequency makes the error envelope SPRING_REST at u = 1, so the shape depends only on bounce.
+function springProgress(bounce: number, u: number): number {
+  if (u <= 0) return 0
+  if (u >= 1) return 1
+  const zeta = 1 - bounce
+  if (zeta >= 1) return criticallyDamped(u)
+  if (zeta <= 0) return 1 - Math.cos(2 * Math.PI * u)
+  const omega = -Math.log(SPRING_REST * Math.sqrt(1 - zeta * zeta)) / zeta
+  const damped = omega * Math.sqrt(1 - zeta * zeta)
+  const decay = Math.exp(-zeta * omega * u)
+  const offset = decay * (Math.cos(damped * u) + ((zeta * omega) / damped) * Math.sin(damped * u))
+  return 1 - offset
+}
+
+const CRITICAL_OMEGA = solveCriticalOmega()
+
+function criticallyDamped(u: number): number {
+  return 1 - Math.exp(-CRITICAL_OMEGA * u) * (1 + CRITICAL_OMEGA * u)
+}
+
+function solveCriticalOmega(): number {
+  let omega = 9
+  for (let iteration = 0; iteration < 8; iteration += 1) {
+    const decay = Math.exp(-omega)
+    const error = decay * (1 + omega) - SPRING_REST
+    const slope = -omega * decay
+    if (slope === 0) break
+    omega -= error / slope
+  }
+  return omega
 }
 
 function combine(
