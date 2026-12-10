@@ -54,7 +54,7 @@ controls.action.addEventListener('click', () => {
   begun = false
   closePopups()
   setBusy(true)
-  controls.status.textContent = 'Exporting...'
+  controls.status.textContent = exportStatus(0, leadingFrameCount())
   parent.postMessage({ pluginMessage: parsed.request }, '*')
 })
 
@@ -121,7 +121,7 @@ window.onmessage = (event: MessageEvent<{ pluginMessage?: UiMessage }>) => {
     session = new ZipSession(message.zipName, (error) => {
       failExport(error)
     })
-    controls.status.textContent = `Exporting 0 of ${message.count}...`
+    controls.status.textContent = exportStatus(0, leadingFrameCount())
     return
   }
   if (message.type === 'export-frame') {
@@ -240,6 +240,7 @@ function readRows(): ItemForm[] {
     connector: readControl(field(line, '.connector')),
     start: readValue(field(line, '.start')),
     digits: readValue(field(line, '.digits')),
+    ignoreBackground: checked(field(line, '.ignore-background')),
   }))
 }
 
@@ -258,7 +259,7 @@ function appendRow(row: ExportItem): void {
   const line = document.createElement('fig-field')
   line.className = 'scale-row'
 
-  const scale = comboInput('scale', 'Scale', ['0.5x', '0.75x', '1x', '1.5x', '2x', '3x', '4x'], 'x')
+  const scale = comboInput('scale', 'Scale', ['0.5x', '0.75x', '1x', '1.5x', '2x'], 'x')
   const fps = comboInput('fps', 'Frame rate', ['12fps', '24fps', '25fps', '30fps'], 'fps')
   const format = choiceInput('format', 'File type', ['PNG'])
 
@@ -311,7 +312,13 @@ function appendRow(row: ExportItem): void {
   const connector = labeledField('Connector', comboInput('connector', 'Connector', ['None', '-', '_']))
   const start = labeledField('Start', textInput('start', ''))
   const digits = labeledField('Digits', textInput('digits', ''))
-  body.append(prefix, suffix, connector, start, digits)
+  const ignoreRow = document.createElement('fig-field')
+  const ignore = document.createElement('fig-checkbox')
+  ignore.className = 'ignore-background'
+  ignore.setAttribute('label', 'Ignore background')
+  setChecked(ignore, row.ignoreBackground)
+  ignoreRow.append(ignore)
+  body.append(prefix, suffix, connector, start, digits, ignoreRow)
   popup.append(header, body)
   actions.append(more, remove, popup)
 
@@ -475,7 +482,7 @@ function labeledField(label: string, control: HTMLElement): HTMLElement {
 function acceptFrame(message: ExportFrameMessage, ticket: number): void {
   if (ticket !== live || !session) return
   session.add(message.name, toBytes(message.bytes))
-  controls.status.textContent = `${message.board} · ${message.frame}/${message.frameCount} · ${formatScale(message.scale)}x ${formatScale(message.fps)}fps · ${message.index + 1}/${message.count}`
+  controls.status.textContent = exportStatus(message.frame, message.frameCount)
   const ack = { type: 'frame-ack', token: message.token, index: message.index } satisfies FrameAck
   parent.postMessage({ pluginMessage: ack }, '*')
 }
@@ -528,6 +535,26 @@ function enqueue(ticket: number, work: () => Promise<void> | void): void {
 
 function showCount(): void {
   controls.status.textContent = `${counted.frames} frames, ${counted.images} images`
+}
+
+function exportStatus(frame: number, total: number): string {
+  return `Exporting ${frame} of ${total}`
+}
+
+function leadingFrameCount(): number {
+  const frames = summary?.frames ?? []
+  const parsed = requestFromForm(readForm())
+  if ('error' in parsed) return 0
+  const locked = parsed.request.itemsLocked ? parsed.request.items : null
+  for (const frame of frames) {
+    if (skipReason(frame, locked)) continue
+    const rows = locked ?? frame.scales.map((row) => itemFromScale(row.scale, row.suffix))
+    const first = rows[0]
+    const duration = frame.duration
+    if (!first || duration === null) continue
+    return frameCount(duration, first.fps)
+  }
+  return 0
 }
 
 function setBusy(busy: boolean): void {
@@ -598,6 +625,11 @@ function writeValue(element: HTMLElement, value: string): void {
 
 function checked(element: HTMLElement): boolean {
   return 'checked' in element && element.checked === true
+}
+
+function setChecked(element: HTMLElement, value: boolean): void {
+  element.toggleAttribute('checked', value)
+  if ('checked' in element) (element as HTMLElement & { checked: boolean }).checked = value
 }
 
 function field(line: Element, selector: string): HTMLElement {

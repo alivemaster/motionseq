@@ -13,6 +13,7 @@ export interface ExportItem {
   connector: string
   start: number
   digits: number
+  ignoreBackground: boolean
 }
 
 export interface ExportRequest {

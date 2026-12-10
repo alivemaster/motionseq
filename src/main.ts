@@ -63,6 +63,7 @@ function readItem(row: unknown): ExportItem | null {
   if (!('connector' in row) || typeof row.connector !== 'string') return null
   if (!('start' in row) || typeof row.start !== 'number') return null
   if (!('digits' in row) || typeof row.digits !== 'number') return null
+  if (!('ignoreBackground' in row) || typeof row.ignoreBackground !== 'boolean') return null
   return {
     format: 'PNG',
     scale: row.scale,
@@ -72,6 +73,7 @@ function readItem(row: unknown): ExportItem | null {
     connector: row.connector,
     start: row.start,
     digits: row.digits,
+    ignoreBackground: row.ignoreBackground,
   }
 }
 

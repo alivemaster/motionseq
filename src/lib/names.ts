@@ -12,6 +12,7 @@ export const DEFAULT_ITEM: ExportItem = {
   connector: '-',
   start: 0,
   digits: 4,
+  ignoreBackground: false,
 }
 
 export function itemFromScale(scale: number, suffix: string): ExportItem {
@@ -129,6 +130,7 @@ export interface ItemForm {
   connector: string
   start: string
   digits: string
+  ignoreBackground: boolean
 }
 
 export interface ExportForm {
@@ -200,6 +202,7 @@ function parseItems(raw: ItemForm[]): { rows: ExportItem[] } | { error: string }
       connector: parseConnector(row.connector),
       start,
       digits,
+      ignoreBackground: row.ignoreBackground,
     })
   }
   return { rows }

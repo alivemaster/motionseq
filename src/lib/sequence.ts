@@ -246,13 +246,25 @@ async function exportBoard(
     if (stripErrors.length > 0) {
       throw new Error(`Could not remove motion from "${board.name}":\n${stripErrors.join('\n')}`)
     }
-    await clearFrameFill(clone)
     clone.x = frame.x + frame.width + 8000
     clone.y = frame.y
 
     const prepared = pair(clone, board.plans)
     await detachEffectStyles(prepared)
+    const keepsBackground = board.runs.some((run) => !run.item.ignoreBackground)
+    const ignoresBackground = board.runs.some((run) => run.item.ignoreBackground)
+    const savedFill = keepsBackground && ignoresBackground ? readFrameFill(clone, board.name) : null
+    let transparent = false
     for (const run of board.runs) {
+      if (run.item.ignoreBackground) {
+        if (!transparent) {
+          await clearFrameFill(clone)
+          transparent = true
+        }
+      } else if (transparent && savedFill) {
+        await restoreFrameFill(clone, savedFill)
+        transparent = false
+      }
       const prefix = resolvedPrefix(run.item.prefix, frame.name)
       for (let frameIndex = 0; frameIndex < run.times.length; frameIndex += 1) {
         if (handlers.isCancelled()) throw new ExportCancelledError()
@@ -301,6 +313,28 @@ async function exportBoard(
   } finally {
     removeActiveClone()
   }
+}
+
+interface SavedFill {
+  styleId: string
+  paints: string
+}
+
+function readFrameFill(frame: FrameNode, name: string): SavedFill {
+  if (typeof frame.fillStyleId !== 'string' || frame.fills === figma.mixed) {
+    throw new Error(`Frame "${name}" has mixed fills, so its background cannot be kept on some rows and ignored on others.`)
+  }
+  return { styleId: frame.fillStyleId, paints: JSON.stringify(frame.fills) }
+}
+
+async function restoreFrameFill(frame: FrameNode, saved: SavedFill): Promise<void> {
+  if (saved.styleId !== '') {
+    await frame.setFillStyleIdAsync(saved.styleId)
+    return
+  }
+  const paints: unknown = JSON.parse(saved.paints)
+  if (!Array.isArray(paints)) throw new Error('Could not restore the frame fill for the next export row.')
+  frame.fills = paints as Paint[]
 }
 
 async function clearFrameFill(clone: FrameNode): Promise<void> {
