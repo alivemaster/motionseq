@@ -106,7 +106,7 @@ window.onmessage = (event: MessageEvent<{ pluginMessage?: UiMessage }>) => {
     summary = message
     if (!itemsDirty) {
       const scales = message.frames[0]?.scales
-      const items = scales && scales.length > 0 ? scales.map((row) => itemFromScale(row.scale, row.suffix)) : [DEFAULT_ITEM]
+      const items = scales && scales.length > 0 ? scales.map((row) => itemFromScale(row)) : [DEFAULT_ITEM]
       showRows(items)
     } else if (!exporting) update()
     return
@@ -197,7 +197,7 @@ function update(): void {
       skipped.push(reason)
       continue
     }
-    const rows = locked ?? frame.scales.map((row) => itemFromScale(row.scale, row.suffix))
+    const rows = locked ?? frame.scales.map((row) => itemFromScale(row))
     exportable.push({ frame, rows })
   }
   exportableCount = exportable.length
@@ -261,7 +261,7 @@ function appendRow(row: ExportItem): void {
 
   const scale = comboInput('scale', 'Scale', ['0.5x', '0.75x', '1x', '1.5x', '2x'], 'x')
   const fps = comboInput('fps', 'Frame rate', ['12fps', '24fps', '25fps', '30fps'], 'fps')
-  const format = choiceInput('format', 'File type', ['PNG'])
+  const format = choiceInput('format', 'File type', ['PNG', 'JPG'])
 
   const actions = document.createElement('div')
   actions.className = 'row-actions'
@@ -326,7 +326,8 @@ function appendRow(row: ExportItem): void {
   controls.scales.append(line)
   writeCombo(scale, `${formatScale(row.scale)}x`)
   writeCombo(fps, `${formatScale(row.fps)}fps`)
-  writeChoice(format, 'PNG')
+  writeChoice(format, row.format)
+  syncRowBackground(line)
   writeValue(field(popup, '.prefix'), row.prefix)
   writeValue(field(popup, '.suffix'), row.suffix)
   writeCombo(field(popup, '.connector'), row.connector.length === 0 ? 'None' : row.connector)
@@ -451,6 +452,8 @@ function applyMenuChoice(event: Event): void {
   const label = target.querySelector('.choice-value')
   if (label) {
     label.textContent = value
+    const line = target.closest('.scale-row')
+    if (line instanceof HTMLElement && target.closest('.format')) syncRowBackground(line)
     return
   }
   const input = target.parentElement?.querySelector('fig-input-text')
@@ -479,12 +482,80 @@ function labeledField(label: string, control: HTMLElement): HTMLElement {
   return fieldRow
 }
 
-function acceptFrame(message: ExportFrameMessage, ticket: number): void {
+async function acceptFrame(message: ExportFrameMessage, ticket: number): Promise<void> {
   if (ticket !== live || !session) return
-  session.add(message.name, toBytes(message.bytes))
+  const png = toBytes(message.bytes)
+  let bytes = png
+  if (message.format === 'JPG') {
+    try {
+      bytes = await jpegFromPng(png, message.name)
+    } catch (caught) {
+      if (ticket !== live) return
+      const text = caught instanceof Error ? caught.message : String(caught)
+      postAck(message, text)
+      return
+    }
+  }
+  if (ticket !== live || !session) return
+  session.add(message.name, bytes)
   controls.status.textContent = exportStatus(message.frame, message.frameCount)
-  const ack = { type: 'frame-ack', token: message.token, index: message.index } satisfies FrameAck
+  postAck(message)
+}
+
+function postAck(message: ExportFrameMessage, error?: string): void {
+  const ack = {
+    type: 'frame-ack',
+    token: message.token,
+    index: message.index,
+    ...(error ? { error } : {}),
+  } satisfies FrameAck
   parent.postMessage({ pluginMessage: ack }, '*')
+}
+
+const JPEG_QUALITY = 0.92
+
+async function jpegFromPng(bytes: Uint8Array, name: string): Promise<Uint8Array> {
+  const bitmap = await decodePng(bytes, name)
+  try {
+    return await encodeJpeg(bitmap, name)
+  } finally {
+    bitmap.close()
+  }
+}
+
+async function decodePng(bytes: Uint8Array, name: string): Promise<ImageBitmap> {
+  try {
+    const copy = new Uint8Array(bytes.byteLength)
+    copy.set(bytes)
+    return await createImageBitmap(new Blob([copy], { type: 'image/png' }))
+  } catch {
+    throw new Error(`Could not read the PNG for "${name}".`)
+  }
+}
+
+async function encodeJpeg(bitmap: ImageBitmap, name: string): Promise<Uint8Array> {
+  const width = bitmap.width
+  const height = bitmap.height
+  const failure = `Could not encode "${name}" at ${width}x${height}.`
+  try {
+    const canvas = document.createElement('canvas')
+    canvas.width = width
+    canvas.height = height
+    if (canvas.width !== width || canvas.height !== height) throw new Error(failure)
+    const context = canvas.getContext('2d')
+    if (!context) throw new Error(failure)
+    context.fillStyle = '#000000'
+    context.fillRect(0, 0, width, height)
+    context.drawImage(bitmap, 0, 0)
+    const blob = await new Promise<Blob | null>((resolve) => {
+      canvas.toBlob(resolve, 'image/jpeg', JPEG_QUALITY)
+    })
+    if (!blob) throw new Error(failure)
+    return new Uint8Array(await blob.arrayBuffer())
+  } catch (caught) {
+    if (caught instanceof Error && caught.message === failure) throw caught
+    throw new Error(failure)
+  }
 }
 
 function finishExport(message: ExportDone): void {
@@ -548,7 +619,7 @@ function leadingFrameCount(): number {
   const locked = parsed.request.itemsLocked ? parsed.request.items : null
   for (const frame of frames) {
     if (skipReason(frame, locked)) continue
-    const rows = locked ?? frame.scales.map((row) => itemFromScale(row.scale, row.suffix))
+    const rows = locked ?? frame.scales.map((row) => itemFromScale(row))
     const first = rows[0]
     const duration = frame.duration
     if (!first || duration === null) continue
@@ -568,6 +639,23 @@ function setBusy(busy: boolean): void {
     if (control === controls.action) continue
     if (control instanceof HTMLElement) setDisabled(control, busy)
   }
+  syncFormatLocks()
+}
+
+function syncFormatLocks(): void {
+  const lines = controls.scales.querySelectorAll('.scale-row')
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index]
+    if (line instanceof HTMLElement) syncRowBackground(line)
+  }
+}
+
+function syncRowBackground(line: HTMLElement): void {
+  const box = line.querySelector('.ignore-background')
+  if (!(box instanceof HTMLElement)) return
+  const jpg = readChoice(field(line, '.format')) === 'JPG'
+  if (jpg) setChecked(box, false)
+  setDisabled(box, exporting || jpg)
 }
 
 function closePopups(except?: Element): void {

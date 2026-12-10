@@ -1,5 +1,5 @@
 import { ExportCancelledError, exportSelection, removeActiveClone, selectionReport } from './lib/sequence'
-import type { ExportItem, ExportRequest } from './lib/messages'
+import { isImageFormat, type ExportItem, type ExportRequest } from './lib/messages'
 import { invalidRequest } from './lib/names'
 
 const uiWidth = 400
@@ -16,7 +16,7 @@ let exporting = false
 let cancelExport = false
 let lastKey: string | null = null
 let run = 0
-let pending: { token: number; index: number; finish: (cancelled: boolean) => void } | null = null
+let pending: { token: number; index: number; finish: (result: { cancelled: boolean; error?: string }) => void } | null = null
 
 function selectionKey(): string {
   return figma.currentPage.selection.map((node) => node.id).join('\n')
@@ -35,8 +35,8 @@ function messageType(message: unknown): string | null {
   return typeof message.type === 'string' ? message.type : null
 }
 
-function release(cancelled: boolean): void {
-  pending?.finish(cancelled)
+function release(result: { cancelled: boolean; error?: string }): void {
+  pending?.finish(result)
 }
 
 function waitAck(token: number, index: number): Promise<void> {
@@ -44,9 +44,10 @@ function waitAck(token: number, index: number): Promise<void> {
     pending = {
       token,
       index,
-      finish: (cancelled) => {
+      finish: (result) => {
         pending = null
-        if (cancelled) reject(new ExportCancelledError())
+        if (result.cancelled) reject(new ExportCancelledError())
+        else if (result.error) reject(new Error(result.error))
         else resolve()
       },
     }
@@ -55,7 +56,7 @@ function waitAck(token: number, index: number): Promise<void> {
 
 function readItem(row: unknown): ExportItem | null {
   if (typeof row !== 'object' || row === null) return null
-  if (!('format' in row) || row.format !== 'PNG') return null
+  if (!('format' in row) || !isImageFormat(row.format)) return null
   if (!('scale' in row) || typeof row.scale !== 'number') return null
   if (!('fps' in row) || typeof row.fps !== 'number') return null
   if (!('prefix' in row) || typeof row.prefix !== 'string') return null
@@ -65,7 +66,7 @@ function readItem(row: unknown): ExportItem | null {
   if (!('digits' in row) || typeof row.digits !== 'number') return null
   if (!('ignoreBackground' in row) || typeof row.ignoreBackground !== 'boolean') return null
   return {
-    format: 'PNG',
+    format: row.format,
     scale: row.scale,
     fps: row.fps,
     prefix: row.prefix,
@@ -152,7 +153,7 @@ figma.ui.onmessage = (message: unknown) => {
   }
   if (type === 'cancel') {
     cancelExport = true
-    release(true)
+    release({ cancelled: true })
     return
   }
   if (type === 'frame-ack') {
@@ -165,7 +166,8 @@ figma.ui.onmessage = (message: unknown) => {
       'index' in message &&
       message.index === pending.index
     ) {
-      release(false)
+      const error = 'error' in message && typeof message.error === 'string' ? message.error : ''
+      release({ cancelled: false, ...(error.length > 0 ? { error } : {}) })
     }
     return
   }
@@ -173,7 +175,7 @@ figma.ui.onmessage = (message: unknown) => {
 
 figma.on('close', () => {
   cancelExport = true
-  release(true)
+  release({ cancelled: true })
   removeActiveClone()
 })
 

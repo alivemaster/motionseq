@@ -1,7 +1,7 @@
 import { applyFrame, readRest, type EffectWrite, type FrameWrite, type RestPose } from './apply'
 import { assertEasingSupported, expectColor, expectFloat, expectVector, sampleBinding, sampleTimes } from './interpolate'
-import type { ExportItem, ExportRequest, FrameReport, ScaleRow, SummaryMessage } from './messages'
-import { fileName, foldersFor, itemFromScale, resolvedPrefix, skipReason, zipNameFor, zipPath } from './names'
+import type { ExportItem, ExportRequest, FrameReport, ImageFormat, ScaleRow, SummaryMessage } from './messages'
+import { clearsBackground, fileName, foldersFor, itemFromScale, resolvedPrefix, skipReason, zipNameFor, zipPath } from './names'
 import { stripMotion } from './probe'
 
 const EXPORT_PREFIX = 'MotionSeq export - '
@@ -29,6 +29,7 @@ export interface ExportHandlers {
     frameCount: number
     scale: number
     fps: number
+    format: ImageFormat
     board: string
   }) => Promise<void>
 }
@@ -181,7 +182,7 @@ export async function exportSelection(handlers: ExportHandlers): Promise<ExportR
     if (duration === null) continue
     const items = job.itemsLocked
       ? job.items
-      : inspection.report.scales.map((row) => itemFromScale(row.scale, row.suffix))
+      : inspection.report.scales.map((row) => itemFromScale(row))
     ready.push({
       frame: target.frame,
       name: inspection.report.name,
@@ -251,12 +252,12 @@ async function exportBoard(
 
     const prepared = pair(clone, board.plans)
     await detachEffectStyles(prepared)
-    const keepsBackground = board.runs.some((run) => !run.item.ignoreBackground)
-    const ignoresBackground = board.runs.some((run) => run.item.ignoreBackground)
+    const keepsBackground = board.runs.some((run) => !clearsBackground(run.item))
+    const ignoresBackground = board.runs.some((run) => clearsBackground(run.item))
     const savedFill = keepsBackground && ignoresBackground ? readFrameFill(clone, board.name) : null
     let transparent = false
     for (const run of board.runs) {
-      if (run.item.ignoreBackground) {
+      if (clearsBackground(run.item)) {
         if (!transparent) {
           await clearFrameFill(clone)
           transparent = true
@@ -272,6 +273,7 @@ async function exportBoard(
         const time = run.times[frameIndex]
         if (time === undefined) continue
         const writes = prepared.map((item) => ({ item, write: applyAt(item, time) }))
+        // JPG rows are encoded in the UI from this PNG. format 'JPG' would flatten alpha here.
         const bytes = await clone.exportAsync({
           format: 'PNG',
           constraint: { type: 'SCALE', value: run.item.scale },
@@ -282,7 +284,7 @@ async function exportBoard(
         if (handlers.isCancelled()) throw new ExportCancelledError()
         const name = zipPath(
           board.folder,
-          fileName(prefix, run.item.connector, run.item.start + frameIndex, run.item.digits, run.item.suffix),
+          fileName(prefix, run.item.connector, run.item.start + frameIndex, run.item.digits, run.item.suffix, run.item.format),
         )
         await handlers.onFrame({
           name,
@@ -293,6 +295,7 @@ async function exportBoard(
           frameCount: run.times.length,
           scale: run.item.scale,
           fps: run.item.fps,
+          format: run.item.format,
           board: board.name,
         })
         index += 1
@@ -761,25 +764,25 @@ function inspect(target: Target): Inspection {
 }
 
 function readScales(node: SceneNode, frame: FrameNode): { rows: ScaleRow[]; error: string | null } {
-  const own = pngRows(node, frame)
+  const own = imageRows(node, frame)
   if (own.error) return { rows: [], error: own.error }
   if (own.rows.length > 0) return { rows: own.rows, error: null }
   if (node.id !== frame.id) {
-    const parent = pngRows(frame, frame)
+    const parent = imageRows(frame, frame)
     if (parent.error) return { rows: [], error: parent.error }
     if (parent.rows.length > 0) return { rows: parent.rows, error: null }
   }
   return { rows: [{ ...DEFAULT_ROW }], error: null }
 }
 
-function pngRows(node: SceneNode, frame: FrameNode): { rows: ScaleRow[]; error: string | null } {
+function imageRows(node: SceneNode, frame: FrameNode): { rows: ScaleRow[]; error: string | null } {
   if (!('exportSettings' in node)) return { rows: [], error: null }
   const rows: ScaleRow[] = []
   for (const setting of node.exportSettings) {
-    if (setting.format !== 'PNG') continue
+    if (setting.format !== 'PNG' && setting.format !== 'JPG') continue
     const scale = scaleOf(setting.constraint, frame, layerName(frame))
     if (typeof scale !== 'number') return { rows: [], error: scale }
-    rows.push({ format: 'PNG', scale, suffix: setting.suffix ?? '' })
+    rows.push({ format: setting.format, scale, suffix: setting.suffix ?? '' })
   }
   return { rows, error: null }
 }
@@ -945,6 +948,8 @@ const DEBUG_HEADER = `// MotionSeq debug log.
 // Produced when Debug is checked. One JSON array, in export order.
 // One object per exported image, in export order. Numbers are raw samples and read-backs, not rounded.
 // Only layers that were written this frame are listed. Skipped tracks stay in the plugin status text.
+// JPG bytes in the zip are encoded in the UI from this PNG. Transparent pixels are composited over
+// pure black (0, 0, 0) at JPEG quality 0.92. This log does not include pixels.
 //
 // board
 //     Top-level frame name.
@@ -957,7 +962,7 @@ const DEBUG_HEADER = `// MotionSeq debug log.
 // scale
 //     SCALE constraint of this export row.
 // name
-//     Path of this PNG inside the zip.
+//     Path of this image inside the zip. The extension is .png or .jpg.
 // nodes[].label
 //     Layer path. A same-named sibling is marked with #index.
 // nodes[].rest
@@ -989,7 +994,8 @@ const DEBUG_HEADER = `// MotionSeq debug log.
 //         spread: shadow spread, negative allowed. color r/g/b/a are written to effect.color and clamped to 0-1.
 // nodes[].pose
 //     Properties read back from the temporary copy after the write and after exportAsync.
-//     These are the static values the PNG used. Opacity and color channels are clamped to 0-1.
+//     These are the static values the PNG used, before the UI encodes a JPG.
+//     Opacity and color channels are clamped to 0-1.
 //     x, y, rotation, width, height, opacity: the node fields of those names.
 //     relativeTransform: Figma's 2x3 matrix relative to the parent, [[a, b, tx], [c, d, ty]].
 //     layoutPositioning: AUTO or ABSOLUTE. Omitted when the node has no such field.

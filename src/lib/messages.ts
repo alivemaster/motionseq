@@ -1,11 +1,17 @@
+export type ImageFormat = 'PNG' | 'JPG'
+
+export function isImageFormat(value: unknown): value is ImageFormat {
+  return value === 'PNG' || value === 'JPG'
+}
+
 export interface ScaleRow {
-  format: 'PNG'
+  format: ImageFormat
   scale: number
   suffix: string
 }
 
 export interface ExportItem {
-  format: 'PNG'
+  format: ImageFormat
   scale: number
   fps: number
   prefix: string
@@ -31,6 +37,7 @@ export interface FrameAck {
   type: 'frame-ack'
   token: number
   index: number
+  error?: string
 }
 
 export interface FrameReport {
@@ -66,6 +73,7 @@ export interface ExportFrameMessage {
   frameCount: number
   scale: number
   fps: number
+  format: ImageFormat
   board: string
 }
 

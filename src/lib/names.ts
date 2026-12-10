@@ -1,5 +1,5 @@
 import { FRAME_LIMIT_TEXT, MAX_FRAMES, frameCount } from './interpolate'
-import type { ExportItem, ExportRequest, FrameReport } from './messages'
+import { isImageFormat, type ExportItem, type ExportRequest, type FrameReport, type ImageFormat, type ScaleRow } from './messages'
 
 const ILLEGAL = /[\\/:*?"<>|]/g
 
@@ -15,8 +15,12 @@ export const DEFAULT_ITEM: ExportItem = {
   ignoreBackground: false,
 }
 
-export function itemFromScale(scale: number, suffix: string): ExportItem {
-  return { ...DEFAULT_ITEM, scale, suffix }
+export function itemFromScale(row: ScaleRow): ExportItem {
+  return { ...DEFAULT_ITEM, format: row.format, scale: row.scale, suffix: row.suffix }
+}
+
+export function clearsBackground(item: ExportItem): boolean {
+  return item.format === 'PNG' && item.ignoreBackground
 }
 
 export function sanitize(value: string): string {
@@ -42,8 +46,16 @@ export function formatIndex(number: number, digits: number): string {
   return negative ? `-${padded}` : padded
 }
 
-export function fileName(prefix: string, connector: string, number: number, digits: number, suffix: string): string {
-  return `${sanitize(prefix)}${sanitize(connector)}${formatIndex(number, digits)}${sanitize(suffix)}.png`
+export function fileName(
+  prefix: string,
+  connector: string,
+  number: number,
+  digits: number,
+  suffix: string,
+  format: ImageFormat,
+): string {
+  const extension = format === 'JPG' ? 'jpg' : 'png'
+  return `${sanitize(prefix)}${sanitize(connector)}${formatIndex(number, digits)}${sanitize(suffix)}.${extension}`
 }
 
 export function zipPath(folder: string | null, name: string): string {
@@ -80,7 +92,7 @@ export function skipReason(frame: FrameReport, items: ExportItem[] | null): stri
   if (frame.issue) return frame.issue
   if (frame.duration === null) return `Frame "${frame.name}" cannot be exported.`
   if (!items && frame.scaleError) return `${frame.name}: ${frame.scaleError}`
-  const rows = items ?? frame.scales.map((row) => itemFromScale(row.scale, row.suffix))
+  const rows = items ?? frame.scales.map((row) => itemFromScale(row))
   const problem = itemsProblem(rows, frame.duration, frame.name)
   if (problem) return frame.name.length > 0 ? `${frame.name}: ${problem}` : problem
   return null
@@ -111,7 +123,7 @@ export function itemsProblem(items: ExportItem[], duration: number, frameName: s
 }
 
 export function itemProblem(item: ExportItem): string | null {
-  if (item.format !== 'PNG') return 'Only PNG export is supported.'
+  if (!isImageFormat(item.format)) return 'Format must be PNG or JPG.'
   if (!Number.isFinite(item.scale) || item.scale <= 0) return 'Scale must be a finite number greater than 0.'
   if (!Number.isFinite(item.fps) || item.fps <= 0) return 'Frame rate must be a finite number greater than 0.'
   if (!Number.isSafeInteger(item.start)) return 'Start must be an integer.'
@@ -173,14 +185,21 @@ function namesCollide(left: ExportItem, right: ExportItem, countLeft: number, co
 }
 
 function rowFile(item: ExportItem, frameName: string, index: number): string {
-  return fileName(resolvedPrefix(item.prefix, frameName), item.connector, item.start + index, item.digits, item.suffix)
+  return fileName(
+    resolvedPrefix(item.prefix, frameName),
+    item.connector,
+    item.start + index,
+    item.digits,
+    item.suffix,
+    item.format,
+  )
 }
 
 function parseItems(raw: ItemForm[]): { rows: ExportItem[] } | { error: string } {
   if (raw.length === 0) return { error: 'Add at least one export row.' }
   const rows: ExportItem[] = []
   for (const row of raw) {
-    if (row.format !== 'PNG') return { error: 'Only PNG export is supported.' }
+    if (!isImageFormat(row.format)) return { error: 'Format must be PNG or JPG.' }
     const scale = parsePositive(row.scale, 'x', 'Scale')
     if (typeof scale !== 'number') return { error: scale }
     const fps = parsePositive(row.fps, 'fps', 'Frame rate')
@@ -194,7 +213,7 @@ function parseItems(raw: ItemForm[]): { rows: ExportItem[] } | { error: string }
     const digits = Number(digitsText)
     if (!Number.isSafeInteger(digits) || digits > 16) return { error: 'Digits must be an integer from 0 through 16.' }
     rows.push({
-      format: 'PNG',
+      format: row.format,
       scale,
       fps,
       prefix: row.prefix.trim(),
