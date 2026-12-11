@@ -65,6 +65,8 @@ export function assertEasingSupported(easing: MotionEasing | VariableAlias, wher
 }
 
 export function sampleBinding(binding: KeyframeBinding, time: number, where: string): KeyframeValue {
+  const segments = sequentialSegments(binding)
+  if (segments) return sampleSegment(segments, binding.baseValue, time, where)
   let value = binding.baseValue
   for (const operation of OPERATIONS) {
     for (const track of binding.tracks) {
@@ -90,8 +92,80 @@ export function expectColor(value: KeyframeValue, where: string): RGBA {
   return value.value
 }
 
+// Tracks that meet end-to-start are one animation split into segments. Figma stores each
+// segment's times from 0, so a later segment is shifted to start when the previous one ends.
+// Stacking those (SCALE multiplies) plays every segment at once. Sample only the segment under t.
+function sequentialSegments(binding: KeyframeBinding): PlacedSegment[] | null {
+  const tracks = binding.tracks
+  if (tracks.length < 2 || !Number.isFinite(binding.timelineDuration) || binding.timelineDuration <= 0) return null
+  const frames = tracks.map(sortedFrames)
+  if (frames.some((list) => list.length < 2)) return null
+  for (let index = 0; index < frames.length - 1; index += 1) {
+    const previous = frames[index]?.[frames[index].length - 1]
+    const next = frames[index + 1]?.[0]
+    if (!previous || !next || !sameKeyframeValue(previous.value, next.value)) return null
+  }
+  const placed: PlacedSegment[] = []
+  let cursor = frames[0]?.[0]?.timelinePosition ?? 0
+  for (let index = 0; index < tracks.length; index += 1) {
+    const list = frames[index]
+    const track = tracks[index]
+    const localStart = list?.[0]?.timelinePosition
+    const localEnd = list?.[list.length - 1]?.timelinePosition
+    if (!track || localStart === undefined || localEnd === undefined) return null
+    const offset = localStart < cursor - SEGMENT_GAP ? cursor - localStart : 0
+    placed.push({ track, offset })
+    cursor = Math.max(cursor, localEnd + offset)
+  }
+  if (cursor > binding.timelineDuration + SEGMENT_GAP) return null
+  return placed
+}
+
+function sampleSegment(
+  segments: PlacedSegment[],
+  base: KeyframeValue,
+  time: number,
+  where: string,
+): KeyframeValue {
+  let active = segments[0]
+  for (const segment of segments) {
+    const start = sortedFrames(segment.track)[0]?.timelinePosition
+    if (start === undefined || !active) continue
+    if (time >= start + segment.offset - SEGMENT_GAP) active = segment
+  }
+  if (!active) throw new Error(`${where} has a track with no keyframes.`)
+  return combine(active.track.keyframeOperation, base, sampleTrack(active.track, time - active.offset, where), where)
+}
+
+interface PlacedSegment {
+  track: ManualKeyframeTrack
+  offset: number
+}
+
+const SEGMENT_GAP = 1e-4
+
+function sortedFrames(track: ManualKeyframeTrack): ManualKeyframe[] {
+  return [...track.keyframes].sort((a, b) => a.timelinePosition - b.timelinePosition)
+}
+
+function sameKeyframeValue(a: KeyframeValue, b: KeyframeValue): boolean {
+  if (a.type !== b.type) return false
+  if (a.type === 'FLOAT' && b.type === 'FLOAT') return near(a.value, b.value)
+  if (a.type === 'VECTOR' && b.type === 'VECTOR') return near(a.value.x, b.value.x) && near(a.value.y, b.value.y)
+  if (a.type === 'COLOR' && b.type === 'COLOR') {
+    return near(a.value.r, b.value.r) && near(a.value.g, b.value.g) && near(a.value.b, b.value.b) && near(a.value.a, b.value.a)
+  }
+  if (a.type === 'BOOL' && b.type === 'BOOL') return a.value === b.value
+  if (a.type === 'TEXT_DATA' && b.type === 'TEXT_DATA') return a.value === b.value
+  return false
+}
+
+function near(a: number, b: number): boolean {
+  return Math.abs(a - b) <= SEGMENT_GAP * Math.max(1, Math.abs(a), Math.abs(b))
+}
+
 function sampleTrack(track: ManualKeyframeTrack, time: number, where: string): KeyframeValue {
-  const frames = [...track.keyframes].sort((a, b) => a.timelinePosition - b.timelinePosition)
+  const frames = sortedFrames(track)
   if (frames.length === 0) throw new Error(`${where} has a track with no keyframes.`)
   const first = frames[0]
   if (time <= first.timelinePosition) return first.value

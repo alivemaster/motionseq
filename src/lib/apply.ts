@@ -1,3 +1,13 @@
+export interface ScaleOriginAxis {
+  unit: 'PERCENT' | 'PIXELS'
+  value: number
+}
+
+export interface ScaleOrigin {
+  x: ScaleOriginAxis
+  y: ScaleOriginAxis
+}
+
 export interface RestPose {
   x: number
   y: number
@@ -5,6 +15,7 @@ export interface RestPose {
   width: number
   height: number
   aspect: Vector | null
+  origin: ScaleOrigin
 }
 
 export interface EffectWrite {
@@ -60,6 +71,7 @@ export function readRest(node: SceneNode, where: string): RestPose {
     width: node.width,
     height: node.height,
     aspect: readAspect(node),
+    origin: readOrigin(node),
   }
 }
 
@@ -74,13 +86,31 @@ export function scaleBlock(node: SceneNode, where: string): string | null {
 }
 
 export function applyFrame(node: SceneNode, rest: RestPose | undefined, write: FrameWrite, where: string): void {
-  if (write.scaleX !== undefined || write.scaleY !== undefined) {
+  const scaling = write.scaleX !== undefined || write.scaleY !== undefined
+  if (scaling) {
     const blocked = scaleBlock(node, where)
     if (blocked) throw new Error(blocked)
-    if (!rest) throw new Error(`${where} cannot take scale.`)
+    if (!rest || !('x' in node) || !('rotation' in node) || !('resize' in node)) {
+      throw new Error(`${where} cannot take scale.`)
+    }
+    const layout = resolveSize(rest, write) ?? { width: rest.width, height: rest.height }
+    const sx = write.scaleX ?? 1
+    const sy = write.scaleY ?? 1
+    if (!(sx > 0) || !(sy > 0)) {
+      throw new Error(`${where} has scale ${sx}, ${sy}. Scale must be greater than 0.`)
+    }
+    const width = finiteSize(layout.width * sx, `${where} width`)
+    const height = finiteSize(layout.height * sy, `${where} height`)
+    write.width = width
+    write.height = height
+    node.resize(width, height)
+    const placed = placeAroundOrigin(rest, write.translation ?? { x: 0, y: 0 }, write.rotation ?? 0, layout, sx, sy, where)
+    node.rotation = placed.rotation
+    node.x = placed.x
+    node.y = placed.y
   }
-  const size = rest ? frameSize(rest, write, where) : undefined
-  const places = write.translation !== undefined || write.rotation !== undefined || size !== undefined
+  const size = !scaling && rest ? resolveSize(rest, write) : undefined
+  const places = !scaling && (write.translation !== undefined || write.rotation !== undefined || size !== undefined)
   if (places) {
     if (!rest || !('x' in node) || !('rotation' in node) || !('resize' in node)) {
       throw new Error(`${where} cannot take position, rotation, or size.`)
@@ -88,7 +118,15 @@ export function applyFrame(node: SceneNode, rest: RestPose | undefined, write: F
     const width = size ? finiteSize(size.width, `${where} width`) : rest.width
     const height = size ? finiteSize(size.height, `${where} height`) : rest.height
     if (size) node.resize(width, height)
-    const placed = placeTopLeft(rest, write.translation ?? { x: 0, y: 0 }, write.rotation ?? 0, width, height)
+    const placed = placeAroundOrigin(
+      rest,
+      write.translation ?? { x: 0, y: 0 },
+      write.rotation ?? 0,
+      { width, height },
+      1,
+      1,
+      where,
+    )
     node.rotation = placed.rotation
     node.x = placed.x
     node.y = placed.y
@@ -105,22 +143,34 @@ export function applyFrame(node: SceneNode, rest: RestPose | undefined, write: F
   writeEffects(node, write.effects, where)
 }
 
-// Translation moves the top-left. Motion's default anchor is the center, and
-// node.rotation pivots on the top-left, so x/y are solved from that center.
-export function placeTopLeft(
+// node.rotation pivots on the top-left. Motion pivots on transformOrigin, so x/y are solved
+// from that point. The pivot is the origin on the rest box. The written box uses the origin
+// on `layout`, then scale. Percent is of that box. Pixels are from its top-left and scale
+// with sx/sy. 50% 50% is the center, which is what a layer uses when it has no origin.
+function placeAroundOrigin(
   rest: RestPose,
   translation: Vector,
   spin: number,
-  width: number,
-  height: number,
+  layout: { width: number; height: number },
+  sx: number,
+  sy: number,
+  where: string,
 ): { x: number; y: number; rotation: number } {
   const rotation = wrapRotation(rest.rotation + spin)
   const offset = rotateLocal(rest.rotation, translation)
-  const topLeft = { x: rest.x + offset.x, y: rest.y + offset.y }
-  const unrotatedHalf = rotateLocal(rest.rotation, { x: width / 2, y: height / 2 })
-  const center = { x: topLeft.x + unrotatedHalf.x, y: topLeft.y + unrotatedHalf.y }
-  const rotatedHalf = rotateLocal(rotation, { x: width / 2, y: height / 2 })
-  return { x: center.x - rotatedHalf.x, y: center.y - rotatedHalf.y, rotation }
+  const pivot = rotateLocal(rest.rotation, {
+    x: axisOffset(rest.origin.x, rest.width, where),
+    y: axisOffset(rest.origin.y, rest.height, where),
+  })
+  const anchored = rotateLocal(rotation, {
+    x: axisOffset(rest.origin.x, layout.width, where) * sx,
+    y: axisOffset(rest.origin.y, layout.height, where) * sy,
+  })
+  return {
+    x: rest.x + offset.x + pivot.x - anchored.x,
+    y: rest.y + offset.y + pivot.y - anchored.y,
+    rotation,
+  }
 }
 
 export function resolveSize(rest: RestPose, write: FrameWrite): { width: number; height: number } | undefined {
@@ -137,26 +187,26 @@ export function resolveSize(rest: RestPose, write: FrameWrite): { width: number;
   return { width, height }
 }
 
-// Scale multiplies the resolved size. It is not a pixel size, and it does not change stroke weight.
-// The multiplied size then uses the same center solve as a width and height change.
-function frameSize(
-  rest: RestPose,
-  write: FrameWrite,
-  where: string,
-): { width: number; height: number } | undefined {
-  const resolved = resolveSize(rest, write)
-  if (write.scaleX === undefined && write.scaleY === undefined) return resolved
-  const sx = write.scaleX ?? 1
-  const sy = write.scaleY ?? 1
-  if (!(sx > 0) || !(sy > 0)) {
-    throw new Error(`${where} has scale ${sx}, ${sy}. Scale must be greater than 0.`)
-  }
-  const base = resolved ?? { width: rest.width, height: rest.height }
-  const width = finiteSize(base.width * sx, `${where} width`)
-  const height = finiteSize(base.height * sy, `${where} height`)
-  write.width = width
-  write.height = height
-  return { width, height }
+// The crop window FILL or FIT would show at the rest size. Kept while the layer is resized,
+// so the picture stretches with the scale instead of being fitted again.
+export function imageFillWindow(
+  mode: 'FILL' | 'FIT',
+  imageWidth: number,
+  imageHeight: number,
+  nodeWidth: number,
+  nodeHeight: number,
+): Transform | null {
+  if (!(imageWidth > 0) || !(imageHeight > 0) || !(nodeWidth > 0) || !(nodeHeight > 0)) return null
+  const fitX = nodeWidth / imageWidth
+  const fitY = nodeHeight / imageHeight
+  const uniform = mode === 'FILL' ? Math.max(fitX, fitY) : Math.min(fitX, fitY)
+  if (!(uniform > 0)) return null
+  const visibleX = nodeWidth / (imageWidth * uniform)
+  const visibleY = nodeHeight / (imageHeight * uniform)
+  return [
+    [visibleX, 0, (1 - visibleX) / 2],
+    [0, visibleY, (1 - visibleY) / 2],
+  ]
 }
 
 export function wrapRotation(degrees: number): number {
@@ -378,6 +428,23 @@ function replacePaint(
 function readAspect(node: SceneNode): Vector | null {
   if ('targetAspectRatio' in node && node.targetAspectRatio) return node.targetAspectRatio
   return null
+}
+
+function readOrigin(node: SceneNode): ScaleOrigin {
+  if (!('transformOrigin' in node)) {
+    return { x: { unit: 'PERCENT', value: 50 }, y: { unit: 'PERCENT', value: 50 } }
+  }
+  const origin = node.transformOrigin
+  return {
+    x: { unit: origin.x.unit, value: origin.x.value },
+    y: { unit: origin.y.unit, value: origin.y.value },
+  }
+}
+
+function axisOffset(axis: ScaleOriginAxis, size: number, where: string): number {
+  if (!Number.isFinite(axis.value)) throw new Error(`${where} has an origin of ${String(axis.value)}.`)
+  if (axis.unit === 'PERCENT') return (axis.value / 100) * size
+  return axis.value
 }
 
 function rotateLocal(degrees: number, point: Vector): Vector {

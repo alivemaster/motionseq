@@ -1,4 +1,4 @@
-import { applyFrame, readRest, scaleBlock, type EffectWrite, type FrameWrite, type RestPose } from './apply'
+import { applyFrame, imageFillWindow, readRest, scaleBlock, type EffectWrite, type FrameWrite, type RestPose } from './apply'
 import { assertEasingSupported, expectColor, expectFloat, expectVector, sampleBinding, sampleTimes } from './interpolate'
 import type { ExportItem, ExportRequest, FrameReport, ImageFormat, ScaleRow, SummaryMessage } from './messages'
 import { clearsBackground, fileName, foldersFor, itemFromScale, resolvedPrefix, skipReason, zipNameFor, zipPath } from './names'
@@ -271,6 +271,7 @@ async function exportBoard(
 
     const prepared = pair(clone, board.plans)
     await detachEffectStyles(prepared)
+    await bakeScaleImages(prepared)
     const keepsBackground = board.runs.some((run) => !clearsBackground(run.item))
     const ignoresBackground = board.runs.some((run) => clearsBackground(run.item))
     const savedFill = keepsBackground && ignoresBackground ? readFrameFill(clone, board.name) : null
@@ -455,6 +456,30 @@ function sampleEffect(effect: EffectChannel, time: number, label: string): Effec
     write.color = expectColor(sampleBinding(effect.color, time, `${where}.COLOR`), `${where}.COLOR`)
   }
   return write
+}
+
+async function bakeScaleImages(nodes: PreparedNode[]): Promise<void> {
+  for (const item of nodes) {
+    if (!item.rest) continue
+    if (!item.channels.scaleX && !item.channels.scaleY && !item.channels.scaleXY) continue
+    if (!('fills' in item.node) || item.node.fills === figma.mixed) continue
+    const next = item.node.fills.slice()
+    let changed = false
+    for (let index = 0; index < next.length; index += 1) {
+      const paint = next[index]
+      if (!paint || paint.type !== 'IMAGE') continue
+      if ((paint.scaleMode !== 'FILL' && paint.scaleMode !== 'FIT') || paint.rotation) continue
+      if (!paint.imageHash) continue
+      const image = figma.getImageByHash(paint.imageHash)
+      if (!image) throw new Error(`${item.label} has an image fill that could not be read.`)
+      const size = await image.getSizeAsync()
+      const crop = imageFillWindow(paint.scaleMode, size.width, size.height, item.rest.width, item.rest.height)
+      if (!crop) throw new Error(`${item.label} has an image fill that could not be scaled.`)
+      next[index] = { ...paint, scaleMode: 'CROP', imageTransform: crop }
+      changed = true
+    }
+    if (changed) item.node.fills = next
+  }
 }
 
 async function detachEffectStyles(nodes: PreparedNode[]): Promise<void> {
@@ -970,6 +995,10 @@ interface DebugNode {
     width: number
     height: number
     aspect: { x: number; y: number } | null
+    origin: {
+      x: { unit: 'PERCENT' | 'PIXELS'; value: number }
+      y: { unit: 'PERCENT' | 'PIXELS'; value: number }
+    }
   }
   write: FrameWrite
   pose: DebugPose
@@ -1053,15 +1082,20 @@ const DEBUG_HEADER = `// MotionSeq debug log.
 //     Present only when the layer takes position, rotation, or size.
 //     x, y: top-left in the parent. rotation: rest angle in degrees, positive counterclockwise, same sign as node.rotation.
 //     width, height: rest size. aspect: locked ratio {x, y}, or null when proportions are not locked.
+//     origin: the motion anchor. Rotation, scale, and size all pivot on it.
+//         unit PERCENT is of the box before that frame's scale (50 is the center). PIXELS is from the top-left.
+//         The default, when the layer has no origin, is 50 percent on both axes.
 // nodes[].write
 //     Sampled values for this frame, before they are clamped or wrapped. Missing fields were not animated.
 //     translation: offset in the layer's own axes, x right, y down. It is not an absolute position.
-//         The write rotates that offset by the rest angle, then solves the top-left so the visual center stays the pivot.
+//         The write rotates that offset by the rest angle, then solves the top-left so rest.origin stays the pivot.
 //         pose.x/y is therefore not rest.x/y + translation.
 //     rotation: degrees added to the rest angle, not wrapped. node.rotation is wrapped to -180..180.
 //     scaleX, scaleY: sampled 2D scale. 1 is neutral. An axis with no track stays 1. These are not pixel sizes.
 //         Width and height are resolved first, including a locked aspect ratio, then each side is multiplied.
-//         The product is what resize receives. Stroke weight is not multiplied. Values <= 0 stop the frame.
+//         The product is what resize receives. The anchor stays on rest.origin; it is not hardcoded to the center.
+//         Stroke weight is not multiplied. A FILL or FIT image is frozen to its rest crop, then stretched.
+//         Values <= 0 stop the frame.
 //     width, height: sampled size, unless scaleX or scaleY is present. Then both are the sizes passed to resize.
 //         If only one side is sampled and aspect is set, the other side follows the ratio before that multiply.
 //     opacity: 0-1.
@@ -1119,6 +1153,10 @@ function copyRest(rest: RestPose): NonNullable<DebugNode['rest']> {
     width: rest.width,
     height: rest.height,
     aspect: rest.aspect ? { x: rest.aspect.x, y: rest.aspect.y } : null,
+    origin: {
+      x: { unit: rest.origin.x.unit, value: rest.origin.x.value },
+      y: { unit: rest.origin.y.unit, value: rest.origin.y.value },
+    },
   }
 }
 
