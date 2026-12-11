@@ -1,4 +1,4 @@
-import { applyFrame, readRest, type EffectWrite, type FrameWrite, type RestPose } from './apply'
+import { applyFrame, readRest, scaleBlock, type EffectWrite, type FrameWrite, type RestPose } from './apply'
 import { assertEasingSupported, expectColor, expectFloat, expectVector, sampleBinding, sampleTimes } from './interpolate'
 import type { ExportItem, ExportRequest, FrameReport, ImageFormat, ScaleRow, SummaryMessage } from './messages'
 import { clearsBackground, fileName, foldersFor, itemFromScale, resolvedPrefix, skipReason, zipNameFor, zipPath } from './names'
@@ -46,6 +46,9 @@ interface Channels {
   rotation?: KeyframeBinding
   width?: KeyframeBinding
   height?: KeyframeBinding
+  scaleX?: KeyframeBinding
+  scaleY?: KeyframeBinding
+  scaleXY?: KeyframeBinding
   opacity?: KeyframeBinding
   cornerRadius?: KeyframeBinding
   topLeftRadius?: KeyframeBinding
@@ -70,7 +73,22 @@ interface Channels {
   effects: EffectChannel[]
 }
 
-type FloatChannel = Exclude<keyof Channels, 'fills' | 'strokes' | 'effects' | 'translationX' | 'translationY' | 'translationXY' | 'rotation' | 'width' | 'height' | 'opacity'>
+type FloatChannel = Exclude<
+  keyof Channels,
+  | 'fills'
+  | 'strokes'
+  | 'effects'
+  | 'translationX'
+  | 'translationY'
+  | 'translationXY'
+  | 'rotation'
+  | 'width'
+  | 'height'
+  | 'scaleX'
+  | 'scaleY'
+  | 'scaleXY'
+  | 'opacity'
+>
 
 const FLOAT_FIELDS: Partial<Record<KeyframePropertyFieldName, FloatChannel>> = {
   CORNER_RADIUS: 'cornerRadius',
@@ -117,6 +135,7 @@ interface Scan {
   plans: Plan[]
   notes: string[]
   sawManual: boolean
+  issue: string | null
 }
 
 interface Target {
@@ -379,6 +398,11 @@ function applyAt(item: PreparedNode, time: number): FrameWrite {
   if (channels.height) {
     write.height = expectFloat(sampleBinding(channels.height, time, `${label} HEIGHT`), `${label} HEIGHT`)
   }
+  const scale = sampleScale(channels, label, time)
+  if (scale) {
+    write.scaleX = scale.x
+    write.scaleY = scale.y
+  }
   if (channels.opacity) {
     write.opacity = expectFloat(sampleBinding(channels.opacity, time, `${label} OPACITY`), `${label} OPACITY`)
   }
@@ -462,7 +486,10 @@ function pair(clone: FrameNode, plans: Plan[]): PreparedNode[] {
         plan.channels.translationXY ||
         plan.channels.rotation ||
         plan.channels.width ||
-        plan.channels.height,
+        plan.channels.height ||
+        plan.channels.scaleX ||
+        plan.channels.scaleY ||
+        plan.channels.scaleXY,
     )
     return {
       node,
@@ -518,6 +545,21 @@ function readChannels(node: SceneNode, animations: Animations, label: string, sc
         channels.height = binding
         supported = true
         break
+      case 'SCALE_X':
+        assertTracks(binding, where)
+        channels.scaleX = binding
+        supported = true
+        break
+      case 'SCALE_Y':
+        assertTracks(binding, where)
+        channels.scaleY = binding
+        supported = true
+        break
+      case 'SCALE_XY':
+        assertTracks(binding, where)
+        channels.scaleXY = binding
+        supported = true
+        break
       case 'OPACITY':
         assertTracks(binding, where)
         channels.opacity = binding
@@ -538,7 +580,44 @@ function readChannels(node: SceneNode, animations: Animations, label: string, sc
   supported = collectPaints(animations.fills, 'fills', channels.fills, label, scan) || supported
   supported = collectPaints(animations.strokes, 'strokes', channels.strokes, label, scan) || supported
   supported = collectEffects(node, animations.effects, channels.effects, label, scan) || supported
+  const scaleIssue = scaleIssueFor(node, channels, label)
+  if (scaleIssue) {
+    if (!scan.issue) scan.issue = scaleIssue
+    return null
+  }
   return supported ? channels : null
+}
+
+function sampleScale(channels: Channels, label: string, time: number): { x: number; y: number } | null {
+  if (!channels.scaleX && !channels.scaleY && !channels.scaleXY) return null
+  let x = 1
+  let y = 1
+  if (channels.scaleXY) {
+    const vector = expectVector(sampleBinding(channels.scaleXY, time, `${label} SCALE_XY`), `${label} SCALE_XY`)
+    x = vector.x
+    y = vector.y
+  }
+  if (channels.scaleX) {
+    x = expectFloat(sampleBinding(channels.scaleX, time, `${label} SCALE_X`), `${label} SCALE_X`)
+  }
+  if (channels.scaleY) {
+    y = expectFloat(sampleBinding(channels.scaleY, time, `${label} SCALE_Y`), `${label} SCALE_Y`)
+  }
+  return { x, y }
+}
+
+function scaleIssueFor(node: SceneNode, channels: Channels, label: string): string | null {
+  if (!channels.scaleX && !channels.scaleY && !channels.scaleXY) return null
+  if (channels.scaleXY && channels.scaleX && channels.scaleY) {
+    return `${label} has both SCALE_X and SCALE_XY, and both SCALE_Y and SCALE_XY. They are not combined.`
+  }
+  if (channels.scaleXY && channels.scaleX) {
+    return `${label} has both SCALE_X and SCALE_XY. They are not combined.`
+  }
+  if (channels.scaleXY && channels.scaleY) {
+    return `${label} has both SCALE_Y and SCALE_XY. They are not combined.`
+  }
+  return scaleBlock(node, label)
 }
 
 function collectPaints(
@@ -745,20 +824,24 @@ function inspect(target: Target): Inspection {
     empty.report.issue = `Frame "${name}" has a timeline duration of ${duration}s. Nothing to export.`
     return empty
   }
-  const scan: Scan = { plans: [], notes: [], sawManual: false }
+  const scan: Scan = { plans: [], notes: [], sawManual: false, issue: null }
   walk(target.frame, (node, indexPath, label) => {
     const channels = readChannels(node, node.animations, label, scan)
     if (channels) scan.plans.push({ indexPath, label, channels })
   })
   empty.report.duration = duration
   empty.report.notes = scan.notes
+  if (scan.issue) {
+    empty.report.issue = scan.issue
+    return empty
+  }
   empty.plans = scan.plans
   if (!scan.sawManual) {
     empty.report.issue = `Frame "${name}" has a Motion timeline but no manual tracks.`
     return empty
   }
   if (scan.plans.length === 0) {
-    empty.report.issue = `Frame "${name}" has no position, rotation, size, opacity, color, corner, stroke, spacing, shadow, or blur tracks.`
+    empty.report.issue = `Frame "${name}" has no position, rotation, size, scale, opacity, color, corner, stroke, spacing, shadow, or blur tracks.`
   }
   return empty
 }
@@ -976,7 +1059,11 @@ const DEBUG_HEADER = `// MotionSeq debug log.
 //         The write rotates that offset by the rest angle, then solves the top-left so the visual center stays the pivot.
 //         pose.x/y is therefore not rest.x/y + translation.
 //     rotation: degrees added to the rest angle, not wrapped. node.rotation is wrapped to -180..180.
-//     width, height: sampled size. If only one side is sampled and aspect is set, the other side follows the ratio.
+//     scaleX, scaleY: sampled 2D scale. 1 is neutral. An axis with no track stays 1. These are not pixel sizes.
+//         Width and height are resolved first, including a locked aspect ratio, then each side is multiplied.
+//         The product is what resize receives. Stroke weight is not multiplied. Values <= 0 stop the frame.
+//     width, height: sampled size, unless scaleX or scaleY is present. Then both are the sizes passed to resize.
+//         If only one side is sampled and aspect is set, the other side follows the ratio before that multiply.
 //     opacity: 0-1.
 //     fills, strokes: solid paints. index is the paints array index. color r/g/b/a are 0-1.
 //         RGB is written to paint.color. A is written to paint.opacity.
@@ -1039,6 +1126,8 @@ const WRITE_NUMBERS = [
   'rotation',
   'width',
   'height',
+  'scaleX',
+  'scaleY',
   'opacity',
   'cornerRadius',
   'topLeftRadius',

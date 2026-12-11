@@ -21,6 +21,8 @@ export interface FrameWrite {
   rotation?: number
   width?: number
   height?: number
+  scaleX?: number
+  scaleY?: number
   opacity?: number
   fills?: { index: number; color: RGBA }[]
   strokes?: { index: number; color: RGBA }[]
@@ -61,8 +63,23 @@ export function readRest(node: SceneNode, where: string): RestPose {
   }
 }
 
+export function scaleBlock(node: SceneNode, where: string): string | null {
+  if (node.type === 'TEXT') return `${where} is text and cannot take scale.`
+  if (node.type === 'GROUP' || node.type === 'TRANSFORM_GROUP') return `${where} is a group and cannot take scale.`
+  if ('layoutMode' in node && node.layoutMode !== 'NONE') {
+    return `${where} is an auto-layout frame and cannot take scale.`
+  }
+  if (!('resize' in node)) return `${where} cannot take scale.`
+  return null
+}
+
 export function applyFrame(node: SceneNode, rest: RestPose | undefined, write: FrameWrite, where: string): void {
-  const size = rest ? resolveSize(rest, write) : undefined
+  if (write.scaleX !== undefined || write.scaleY !== undefined) {
+    const blocked = scaleBlock(node, where)
+    if (blocked) throw new Error(blocked)
+    if (!rest) throw new Error(`${where} cannot take scale.`)
+  }
+  const size = rest ? frameSize(rest, write, where) : undefined
   const places = write.translation !== undefined || write.rotation !== undefined || size !== undefined
   if (places) {
     if (!rest || !('x' in node) || !('rotation' in node) || !('resize' in node)) {
@@ -117,6 +134,28 @@ export function resolveSize(rest: RestPose, write: FrameWrite): { width: number;
     if (write.width !== undefined && write.height === undefined) height = (width * aspect.y) / aspect.x
     if (write.height !== undefined && write.width === undefined) width = (height * aspect.x) / aspect.y
   }
+  return { width, height }
+}
+
+// Scale multiplies the resolved size. It is not a pixel size, and it does not change stroke weight.
+// The multiplied size then uses the same center solve as a width and height change.
+function frameSize(
+  rest: RestPose,
+  write: FrameWrite,
+  where: string,
+): { width: number; height: number } | undefined {
+  const resolved = resolveSize(rest, write)
+  if (write.scaleX === undefined && write.scaleY === undefined) return resolved
+  const sx = write.scaleX ?? 1
+  const sy = write.scaleY ?? 1
+  if (!(sx > 0) || !(sy > 0)) {
+    throw new Error(`${where} has scale ${sx}, ${sy}. Scale must be greater than 0.`)
+  }
+  const base = resolved ?? { width: rest.width, height: rest.height }
+  const width = finiteSize(base.width * sx, `${where} width`)
+  const height = finiteSize(base.height * sy, `${where} height`)
+  write.width = width
+  write.height = height
   return { width, height }
 }
 
