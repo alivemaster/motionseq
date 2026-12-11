@@ -63,6 +63,11 @@ export interface FrameWrite {
   pathTrimEnd?: number
   dashPattern?: number[]
   strokesHidden?: boolean
+  translateZ?: number
+  rotateX?: number
+  rotateY?: number
+  rotateZ?: number
+  perspective?: number
 }
 
 const MIN_SIZE = 0.01
@@ -109,6 +114,17 @@ function hasVisibleFill(node: SceneNode & { vectorNetwork: VectorNetwork }): boo
   if (node.fills === figma.mixed) return true
   if (node.fills.some((paint) => paint.visible !== false)) return true
   return node.vectorNetwork.regions?.some((region) => region.fills?.some((paint) => paint.visible !== false)) === true
+}
+
+export function transform3dBlock(node: SceneNode, label: string): string | null {
+  if (!('transform3d' in node)) return `${label} cannot take a 3D transform.`
+  if (node.transform3d.type === 'FREEFORM') return `${label} has a FREEFORM 3D transform and cannot be written.`
+  return null
+}
+
+export function perspectiveBlock(node: SceneNode, label: string): string | null {
+  if (!('scene3d' in node)) return `${label} has no scene3d and cannot take perspective.`
+  return null
 }
 
 export function scaleBlock(node: SceneNode, where: string): string | null {
@@ -177,6 +193,8 @@ export async function applyFrame(node: SceneNode, rest: RestPose | undefined, wr
   writeStrokes(node, write, where)
   writeLayout(node, write, where)
   writeEffects(node, write.effects, where)
+  writeTransform3d(node, write, where)
+  writePerspective(node, write.perspective, where)
   if (write.pathTrimStart !== undefined || write.pathTrimEnd !== undefined) await writeTrim(node, write, where)
 }
 
@@ -669,4 +687,68 @@ function clampMinZero(value: number, where: string): number {
 function finiteNumber(value: number, where: string): number {
   if (!Number.isFinite(value)) throw new Error(`${where} is ${String(value)}.`)
   return value
+}
+
+// NONE has no stored channels, so an axis this frame did not sample is 0.
+// FIXED_ORDER keeps those axes. Rotations are not wrapped; only node.rotation is.
+function writeTransform3d(node: SceneNode, write: FrameWrite, where: string): void {
+  if (
+    write.translateZ === undefined &&
+    write.rotateX === undefined &&
+    write.rotateY === undefined &&
+    write.rotateZ === undefined
+  ) {
+    return
+  }
+  if (!('transform3d' in node)) throw new Error(`${where} cannot take a 3D transform.`)
+  const current = node.transform3d
+  if (current.type === 'FREEFORM') throw new Error(`${where} has a FREEFORM 3D transform and cannot be written.`)
+  const translateZ = finiteNumber(
+    write.translateZ ?? (current.type === 'FIXED_ORDER' ? current.translateZ : 0),
+    `${where} translateZ`,
+  )
+  const rotateX = finiteNumber(
+    write.rotateX ?? (current.type === 'FIXED_ORDER' ? current.rotateX : 0),
+    `${where} rotateX`,
+  )
+  const rotateY = finiteNumber(
+    write.rotateY ?? (current.type === 'FIXED_ORDER' ? current.rotateY : 0),
+    `${where} rotateY`,
+  )
+  const rotateZ = finiteNumber(
+    write.rotateZ ?? (current.type === 'FIXED_ORDER' ? current.rotateZ : 0),
+    `${where} rotateZ`,
+  )
+  if (current.type === 'NONE') {
+    node.transform3d = { type: 'FIXED_ORDER', translateZ, rotateX, rotateY, rotateZ }
+    return
+  }
+  node.transform3d = {
+    type: 'FIXED_ORDER',
+    translateZ,
+    rotateX,
+    rotateY,
+    rotateZ,
+    ...(current.backfaceVisible !== undefined ? { backfaceVisible: current.backfaceVisible } : {}),
+    ...(current.visible !== undefined ? { visible: current.visible } : {}),
+  }
+}
+
+function writePerspective(node: SceneNode, value: number | undefined, where: string): void {
+  if (value === undefined) return
+  if (!('scene3d' in node)) throw new Error(`${where} has no scene3d and cannot take perspective.`)
+  const perspective = finiteNumber(value, `${where} perspective`)
+  if (perspective < 0) {
+    throw new Error(`${where} perspective is ${perspective}. Perspective must be 0 or greater.`)
+  }
+  const scene = node.scene3d
+  if (!scene) {
+    node.scene3d = { perspective, preserve3d: false }
+    return
+  }
+  node.scene3d = {
+    perspective,
+    preserve3d: scene.preserve3d,
+    ...(scene.visible !== undefined ? { visible: scene.visible } : {}),
+  }
 }

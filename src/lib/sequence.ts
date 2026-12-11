@@ -3,8 +3,10 @@ import {
   captureTrimSource,
   imageFillWindow,
   pathTrimBlock,
+  perspectiveBlock,
   readRest,
   scaleBlock,
+  transform3dBlock,
   type EffectWrite,
   type FrameWrite,
   type RestPose,
@@ -82,6 +84,11 @@ interface Channels {
   gridColumnGap?: KeyframeBinding
   pathTrimStart?: KeyframeBinding
   pathTrimEnd?: KeyframeBinding
+  translateZ?: KeyframeBinding
+  rotateX?: KeyframeBinding
+  rotateY?: KeyframeBinding
+  rotateZ?: KeyframeBinding
+  perspective?: KeyframeBinding
   fills: PaintChannel[]
   strokes: PaintChannel[]
   effects: EffectChannel[]
@@ -104,6 +111,11 @@ type FloatChannel = Exclude<
   | 'opacity'
   | 'pathTrimStart'
   | 'pathTrimEnd'
+  | 'translateZ'
+  | 'rotateX'
+  | 'rotateY'
+  | 'rotateZ'
+  | 'perspective'
 >
 
 const FLOAT_FIELDS: Partial<Record<KeyframePropertyFieldName, FloatChannel>> = {
@@ -473,6 +485,36 @@ async function applyAt(item: PreparedNode, time: number): Promise<FrameWrite> {
       `${label} PATH_TRIM_END`,
     )
   }
+  if (channels.translateZ) {
+    write.translateZ = expectFloat(
+      sampleBinding(channels.translateZ, time, `${label} TRANSFORM_3D_TRANSLATION_Z`),
+      `${label} TRANSFORM_3D_TRANSLATION_Z`,
+    )
+  }
+  if (channels.rotateX) {
+    write.rotateX = expectFloat(
+      sampleBinding(channels.rotateX, time, `${label} TRANSFORM_3D_ROTATION_X`),
+      `${label} TRANSFORM_3D_ROTATION_X`,
+    )
+  }
+  if (channels.rotateY) {
+    write.rotateY = expectFloat(
+      sampleBinding(channels.rotateY, time, `${label} TRANSFORM_3D_ROTATION_Y`),
+      `${label} TRANSFORM_3D_ROTATION_Y`,
+    )
+  }
+  if (channels.rotateZ) {
+    write.rotateZ = expectFloat(
+      sampleBinding(channels.rotateZ, time, `${label} TRANSFORM_3D_ROTATION_Z`),
+      `${label} TRANSFORM_3D_ROTATION_Z`,
+    )
+  }
+  if (channels.perspective) {
+    write.perspective = expectFloat(
+      sampleBinding(channels.perspective, time, `${label} SCENE_3D_PERSPECTIVE`),
+      `${label} SCENE_3D_PERSPECTIVE`,
+    )
+  }
   await applyFrame(item.node, item.rest, write, label)
   return write
 }
@@ -647,6 +689,31 @@ function readChannels(node: SceneNode, animations: Animations, label: string, sc
         channels.pathTrimEnd = binding
         supported = true
         break
+      case 'TRANSFORM_3D_TRANSLATION_Z':
+        assertTracks(binding, where)
+        channels.translateZ = binding
+        supported = true
+        break
+      case 'TRANSFORM_3D_ROTATION_X':
+        assertTracks(binding, where)
+        channels.rotateX = binding
+        supported = true
+        break
+      case 'TRANSFORM_3D_ROTATION_Y':
+        assertTracks(binding, where)
+        channels.rotateY = binding
+        supported = true
+        break
+      case 'TRANSFORM_3D_ROTATION_Z':
+        assertTracks(binding, where)
+        channels.rotateZ = binding
+        supported = true
+        break
+      case 'SCENE_3D_PERSPECTIVE':
+        assertTracks(binding, where)
+        channels.perspective = binding
+        supported = true
+        break
       default: {
         const floatKey = FLOAT_FIELDS[field]
         if (floatKey) {
@@ -670,6 +737,11 @@ function readChannels(node: SceneNode, animations: Animations, label: string, sc
   const trimIssue = trimIssueFor(node, channels, label)
   if (trimIssue) {
     if (!scan.issue) scan.issue = trimIssue
+    return null
+  }
+  const transformIssue = transformIssueFor(node, channels, label)
+  if (transformIssue) {
+    if (!scan.issue) scan.issue = transformIssue
     return null
   }
   return supported ? channels : null
@@ -696,6 +768,15 @@ function sampleScale(channels: Channels, label: string, time: number): { x: numb
 function trimIssueFor(node: SceneNode, channels: Channels, label: string): string | null {
   if (!channels.pathTrimStart && !channels.pathTrimEnd) return null
   return pathTrimBlock(node, label)
+}
+
+function transformIssueFor(node: SceneNode, channels: Channels, label: string): string | null {
+  if (channels.translateZ || channels.rotateX || channels.rotateY || channels.rotateZ) {
+    const blocked = transform3dBlock(node, label)
+    if (blocked) return blocked
+  }
+  if (channels.perspective) return perspectiveBlock(node, label)
+  return null
 }
 
 function scaleIssueFor(node: SceneNode, channels: Channels, label: string): string | null {
@@ -938,7 +1019,7 @@ function inspect(target: Target): Inspection {
     return empty
   }
   if (scan.plans.length === 0) {
-    empty.report.issue = `Frame "${name}" has no position, rotation, size, scale, opacity, color, corner, stroke, spacing, shadow, blur, or path trim tracks.`
+    empty.report.issue = `Frame "${name}" has no position, rotation, size, scale, opacity, color, corner, stroke, spacing, shadow, blur, path trim, or 3D tracks.`
   }
   return empty
 }
@@ -1111,6 +1192,24 @@ interface DebugPose {
   gridColumnGap?: number
   effects?: DebugEffect[]
   dashPattern?: number[]
+  transform3d?: DebugTransform3d
+  scene3d?: DebugScene3d | null
+}
+
+interface DebugTransform3d {
+  type: 'NONE' | 'FIXED_ORDER' | 'FREEFORM'
+  translateZ?: number
+  rotateX?: number
+  rotateY?: number
+  rotateZ?: number
+  backfaceVisible?: boolean
+  visible?: boolean
+}
+
+interface DebugScene3d {
+  perspective: number
+  preserve3d: boolean
+  visible?: boolean
 }
 
 interface DebugEffect {
@@ -1307,6 +1406,14 @@ const DEBUG_HEADER = `// MotionSeq debug log.
 //         the path and dash already on the node are left in place. The next frame restores stroke visibility
 //         from after motion was removed.
 //     strokesHidden: true when this frame hides the stroke because the trim window shows no ink.
+//     translateZ: sampled Z translation in pixels. rotateX, rotateY, rotateZ: sampled degrees, not wrapped.
+//         Written to transform3d in the order translateZ, rotateX, rotateY, rotateZ. No matrix is built.
+//         NONE becomes FIXED_ORDER. A channel with no track is 0, and backfaceVisible and visible stay at their defaults.
+//         An existing FIXED_ORDER replaces only the sampled fields and keeps backfaceVisible and visible.
+//         FREEFORM stops the frame.
+//     perspective: sampled scene perspective in pixels, before the nonnegative check.
+//         Written to scene3d.perspective on a frame, component, or instance. preserve3d and visible stay as they were.
+//         A value below 0 stops the frame. 0 is written as 0. A node with no scene3d stops the frame.
 // nodes[].pose
 //     Properties read back from the temporary copy after the write and after exportAsync.
 //     These are the static values the PNG used, before the UI encodes a JPG.
@@ -1326,7 +1433,11 @@ const DEBUG_HEADER = `// MotionSeq debug log.
 //         A progressive blur also includes startRadius, startOffset, and endOffset. The offsets are the rest
 //         direction and are not sampled. Other effect types include radius when they have one.
 //     dashPattern: read back when this frame had path trim. A partial window reads back []. When strokesHidden
-//         is true, this is the dash left in place. Omitted when the frame did not write path trim.`
+//         is true, this is the dash left in place. Omitted when the frame did not write path trim.
+//     transform3d: read back when this frame wrote a 3D transform. type is NONE, FIXED_ORDER, or FREEFORM.
+//         FIXED_ORDER includes translateZ, rotateX, rotateY, and rotateZ, plus backfaceVisible and visible when set.
+//     scene3d: read back when this frame wrote perspective. perspective, preserve3d, and visible when set.
+//         null when the node has no scene after the write.`
 
 function debugText(log: DebugLog): string {
   return `${DEBUG_HEADER}\n${JSON.stringify({ boards: log.boards, frames: log.frames }, null, 2)}\n`
@@ -1585,6 +1696,7 @@ function debugNode(item: PreparedNode, write: FrameWrite): DebugNode {
   ) {
     if ('dashPattern' in item.node) pose.dashPattern = [...item.node.dashPattern]
   }
+  readWritten3d(item.node, write, pose)
   const node: DebugNode = {
     label: item.label,
     write: copyWrite(write),
@@ -1636,6 +1748,11 @@ const WRITE_NUMBERS = [
   'gridColumnGap',
   'pathTrimStart',
   'pathTrimEnd',
+  'translateZ',
+  'rotateX',
+  'rotateY',
+  'rotateZ',
+  'perspective',
 ] as const
 
 function copyWrite(write: FrameWrite): FrameWrite {
@@ -1667,6 +1784,45 @@ function copyEffect(effect: EffectWrite): EffectWrite {
     ...(effect.startRadius !== undefined ? { startRadius: effect.startRadius } : {}),
     ...(effect.spread !== undefined ? { spread: effect.spread } : {}),
     ...(effect.color ? { color: { ...effect.color } } : {}),
+  }
+}
+
+function readWritten3d(node: SceneNode, write: FrameWrite, pose: DebugPose): void {
+  const wroteTransform =
+    write.translateZ !== undefined ||
+    write.rotateX !== undefined ||
+    write.rotateY !== undefined ||
+    write.rotateZ !== undefined
+  if (wroteTransform && 'transform3d' in node) pose.transform3d = copyTransform3d(node.transform3d)
+  if (write.perspective !== undefined && 'scene3d' in node) pose.scene3d = copyScene3d(node.scene3d)
+}
+
+function copyTransform3d(value: Transform3d): DebugTransform3d {
+  if (value.type === 'NONE') return { type: 'NONE' }
+  if (value.type === 'FREEFORM') {
+    return {
+      type: 'FREEFORM',
+      backfaceVisible: value.backfaceVisible,
+      ...(value.visible !== undefined ? { visible: value.visible } : {}),
+    }
+  }
+  return {
+    type: 'FIXED_ORDER',
+    translateZ: value.translateZ,
+    rotateX: value.rotateX,
+    rotateY: value.rotateY,
+    rotateZ: value.rotateZ,
+    ...(value.backfaceVisible !== undefined ? { backfaceVisible: value.backfaceVisible } : {}),
+    ...(value.visible !== undefined ? { visible: value.visible } : {}),
+  }
+}
+
+function copyScene3d(value: Scene3d | null): DebugScene3d | null {
+  if (!value) return null
+  return {
+    perspective: value.perspective,
+    preserve3d: value.preserve3d,
+    ...(value.visible !== undefined ? { visible: value.visible } : {}),
   }
 }
 
