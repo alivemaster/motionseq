@@ -241,12 +241,12 @@ export async function exportSelection(handlers: ExportHandlers): Promise<ExportR
 
   removeActiveClone()
   removeLeftovers()
-  const debugFrames: DebugFrame[] | null = job.debug ? [] : null
+  const debug: DebugLog | null = job.debug ? { boards: [], frames: [] } : null
   let index = 0
   for (const board of ready) {
     if (handlers.isCancelled()) throw new ExportCancelledError()
     try {
-      index = await exportBoard(board, handlers, index, count, debugFrames)
+      index = await exportBoard(board, handlers, index, count, debug)
       for (const note of board.notes) notes.push(`${board.name}: ${note}`)
     } catch (error) {
       if (error instanceof ExportCancelledError) throw error
@@ -254,9 +254,9 @@ export async function exportSelection(handlers: ExportHandlers): Promise<ExportR
     }
   }
   if (index === 0) throw new Error(notes.join('\n') || 'Nothing was exported.')
-  if (debugFrames) {
+  if (debug) {
     notes.push('Debug log: debug.jsonc')
-    return { notes, debugFile: debugText(debugFrames) }
+    return { notes, debugFile: debugText(debug) }
   }
   return { notes }
 }
@@ -266,7 +266,7 @@ async function exportBoard(
   handlers: ExportHandlers,
   index: number,
   count: number,
-  debugFrames: DebugFrame[] | null,
+  debug: DebugLog | null,
 ): Promise<number> {
   const { frame } = board
   const clone = frame.clone()
@@ -291,6 +291,8 @@ async function exportBoard(
     const keepsBackground = board.runs.some((run) => !clearsBackground(run.item))
     const ignoresBackground = board.runs.some((run) => clearsBackground(run.item))
     const savedFill = keepsBackground && ignoresBackground ? readFrameFill(clone, board.name) : null
+    const motion = debug ? readBoardMotion(frame, board.name) : null
+    let loggedBoard = false
     let transparent = false
     for (let runIndex = 0; runIndex < board.runs.length; runIndex += 1) {
       const run = board.runs[runIndex]
@@ -340,8 +342,12 @@ async function exportBoard(
           board: board.name,
         })
         index += 1
-        if (debugFrames) {
-          debugFrames.push({
+        if (debug && motion) {
+          if (!loggedBoard) {
+            debug.boards.push(motion)
+            loggedBoard = true
+          }
+          debug.frames.push({
             board: board.name,
             index: frameIndex,
             time,
@@ -1111,12 +1117,119 @@ interface DebugPaint {
   color?: RGBA
 }
 
+interface DebugLog {
+  boards: DebugBoard[]
+  frames: DebugFrame[]
+}
+
+interface DebugBoard {
+  board: string
+  timelineId: string
+  duration: number
+  nodes: DebugMotionNode[]
+}
+
+interface DebugMotionNode {
+  label: string
+  origin: {
+    x: { unit: 'PERCENT' | 'PIXELS'; value: number }
+    y: { unit: 'PERCENT' | 'PIXELS'; value: number }
+  }
+  aspect?: { x: number; y: number }
+  styles?: DebugStyle[]
+  fields?: DebugMotionField[]
+}
+
+interface DebugStyle {
+  type: 'FIGMA' | 'CUSTOM'
+  name: string
+  styleId: string
+  id: string
+  description?: string
+  duration?: number
+  timelineOffset?: number
+  props?: Record<string, DebugPropValue>
+}
+
+type DebugPropValue = string | number | boolean | DebugEasing
+
+interface DebugMotionField {
+  field: string
+  baseValue: DebugKeyframeValue
+  manualBaseValue?: DebugKeyframeValue
+  timelineDuration: number
+  tracks: DebugMotionTrack[]
+}
+
+interface DebugMotionTrack {
+  id: string
+  keyframeOperation: 'SET' | 'OFFSET' | 'SCALE'
+  keyframes: DebugMotionKeyframe[]
+}
+
+interface DebugMotionKeyframe {
+  id: string
+  timelinePosition: number
+  value: DebugKeyframeValue
+  easing: DebugEasing
+}
+
+interface DebugEasing {
+  type: MotionEasing['type'] | 'VARIABLE_ALIAS'
+  id?: string
+  cubicBezier?: { x1: number; y1: number; x2: number; y2: number }
+  bounce?: number
+}
+
+type DebugKeyframeValue = KeyframeValue
+
 const DEBUG_HEADER = `// MotionSeq debug log.
-// Produced when Debug is checked. One JSON array, in export order.
-// One object per exported image, in export order. Numbers are raw samples and read-backs, not rounded.
-// Only layers that were written this frame are listed. Skipped tracks stay in the plugin status text.
+// Produced when Debug is checked. One JSON object: { boards, frames }.
+// boards holds the animation parameters of each source top-level frame, copied when that frame's export started.
+//     One entry for each top-level frame that produced at least one image, in export order.
+// frames holds one object per exported image, in export order. Numbers there are raw samples and read-backs, not rounded.
+// Join frames[].board with boards[].board, and frames[].nodes[].label with boards[].nodes[].label.
+// The fields from "board" down are on each frames[] object.
+// Only layers written on that image are listed there. A boards node also lists tracks that were not written,
+// and applied animation styles. The plugin status text still says why a track was skipped.
 // JPG bytes in the zip are encoded in the UI from this PNG. Transparent pixels are composited over
 // pure black (0, 0, 0) at JPEG quality 0.92. This log does not include pixels.
+//
+// boards[].board
+//     Top-level frame name. The same string as frames[].board.
+// boards[].timelineId
+//     Id of the timeline that was exported.
+// boards[].duration
+//     Timeline duration in seconds.
+// boards[].nodes
+//     Layers with a node.animations binding that has at least one track, or an applied animation style.
+//     Layers with neither are omitted. The layer path matches frames[].nodes[].label.
+// boards[].nodes[].origin
+//     The layer's transformOrigin. Rotation, scale, and size all pivot on it.
+//     unit PERCENT is of the box before that frame's scale (50 is the center). PIXELS is from the top-left.
+//     When the layer has no origin field, this is the default: 50 percent on both axes.
+// boards[].nodes[].aspect
+//     Locked targetAspectRatio as {x, y}. Omitted when proportions are not locked.
+// boards[].nodes[].styles
+//     Animation styles applied to the layer. They are not expanded into tracks and are not written into frames.
+//     type, name, styleId, and id. duration, timelineOffset, description, and props are included when the style has them.
+//     A prop easing records its type, and cubicBezier or bounce only when that value is stored on the prop.
+//     A variable alias records type VARIABLE_ALIAS and id.
+// boards[].nodes[].fields
+//     Bindings from node.animations, in the order the keys were returned. Sampling reads these bindings.
+//     field is the API name: TRANSLATION_X, fills[0], effects[0].RADIUS, effects[0].properties.<id>, and the same for strokes.
+//     The id is the rest of the field string after ".properties.".
+//     baseValue is the binding base. Sampling combines it with the keyframe value using the track's keyframeOperation.
+//     manualBaseValue is the baseValue on manualKeyframeTracks, and only when the two bases differ.
+//         Manual tracks have no operation. Sampling does not add this base again. Their keyframes are not copied here.
+//     timelineDuration is the duration stored on the binding, in seconds.
+//     tracks keep API order. Each has id, keyframeOperation (SET, OFFSET, or SCALE), and keyframes in API order.
+//         Sampling sorts keyframes by timelinePosition.
+//     keyframes[].timelinePosition is seconds. keyframes[].value is the stored value, including its type.
+//     keyframes[].easing is the easing stored on that keyframe: type, plus cubicBezier {x1, y1, x2, y2} or bounce
+//         when that object is on the keyframe. Preset control points and preset spring bounce are not filled in.
+//         The easing on the first keyframe is stored here and is not used for sampling.
+//         A variable alias is type VARIABLE_ALIAS with id.
 //
 // board
 //     Top-level frame name.
@@ -1198,8 +1311,251 @@ const DEBUG_HEADER = `// MotionSeq debug log.
 //     dashPattern: read back when this frame had path trim. A partial window reads back []. When strokesHidden
 //         is true, this is the dash left in place. Omitted when the frame did not write path trim.`
 
-function debugText(frames: DebugFrame[]): string {
-  return `${DEBUG_HEADER}\n${JSON.stringify(frames, null, 2)}\n`
+function debugText(log: DebugLog): string {
+  return `${DEBUG_HEADER}\n${JSON.stringify({ boards: log.boards, frames: log.frames }, null, 2)}\n`
+}
+
+function readBoardMotion(frame: FrameNode, name: string): DebugBoard {
+  const timeline = frame.timelines[0]
+  if (!timeline) throw new Error(`Frame "${name}" has no Motion timeline.`)
+  const nodes: DebugMotionNode[] = []
+  walk(frame, (node, _indexPath, label) => {
+    const entry = readMotionNode(node, label)
+    if (entry) nodes.push(entry)
+  })
+  return { board: name, timelineId: timeline.id, duration: timeline.duration, nodes }
+}
+
+function readMotionNode(node: SceneNode, label: string): DebugMotionNode | null {
+  const styles = node.animationStyles.map(copyStyle)
+  const fields = readMotionFields(node)
+  if (styles.length === 0 && fields.length === 0) return null
+  const aspect = readDebugAspect(node)
+  return {
+    label,
+    origin: readDebugOrigin(node),
+    ...(aspect ? { aspect } : {}),
+    ...(styles.length > 0 ? { styles } : {}),
+    ...(fields.length > 0 ? { fields } : {}),
+  }
+}
+
+function readDebugOrigin(node: SceneNode): DebugMotionNode['origin'] {
+  if (!('transformOrigin' in node)) {
+    return { x: { unit: 'PERCENT', value: 50 }, y: { unit: 'PERCENT', value: 50 } }
+  }
+  const origin = node.transformOrigin
+  return {
+    x: { unit: origin.x.unit, value: origin.x.value },
+    y: { unit: origin.y.unit, value: origin.y.value },
+  }
+}
+
+function readDebugAspect(node: SceneNode): { x: number; y: number } | undefined {
+  if (!('targetAspectRatio' in node) || !node.targetAspectRatio) return undefined
+  return { x: node.targetAspectRatio.x, y: node.targetAspectRatio.y }
+}
+
+function readMotionFields(node: SceneNode): DebugMotionField[] {
+  const animations = node.animations
+  const manual = node.manualKeyframeTracks
+  const fields: DebugMotionField[] = []
+  for (const key of Object.keys(animations)) {
+    if (key === 'fills') {
+      pushPaintFields(fields, 'fills', animations.fills, manual.fills)
+      continue
+    }
+    if (key === 'strokes') {
+      pushPaintFields(fields, 'strokes', animations.strokes, manual.strokes)
+      continue
+    }
+    if (key === 'effects') {
+      pushEffectFields(fields, animations.effects, manual.effects)
+      continue
+    }
+    const name = key as KeyframePropertyFieldName
+    pushBinding(fields, key, animations[name], manual[name])
+  }
+  return fields
+}
+
+function pushPaintFields(
+  fields: DebugMotionField[],
+  collection: 'fills' | 'strokes',
+  paints: Animations['fills'],
+  manual: ManualKeyframeTracks['fills'],
+): void {
+  if (!paints) return
+  for (const [index, paint] of Object.entries(paints)) {
+    if (!paint) continue
+    const manualPaint = manual?.[Number(index)]
+    if (isBinding(paint)) {
+      pushBinding(fields, `${collection}[${index}]`, paint, isManualBinding(manualPaint) ? manualPaint : undefined)
+      continue
+    }
+    const manualProps = manualPaint && 'properties' in manualPaint ? manualPaint.properties : undefined
+    for (const propertyId of Object.keys(paint.properties)) {
+      pushBinding(
+        fields,
+        `${collection}[${index}].properties.${propertyId}`,
+        paint.properties[propertyId],
+        manualProps?.[propertyId],
+      )
+    }
+  }
+}
+
+function pushEffectFields(
+  fields: DebugMotionField[],
+  effects: Animations['effects'],
+  manual: ManualKeyframeTracks['effects'],
+): void {
+  if (!effects) return
+  for (const [index, effect] of Object.entries(effects)) {
+    if (!effect) continue
+    const manualEffect = manual?.[Number(index)]
+    for (const key of Object.keys(effect)) {
+      if (key === 'properties') {
+        const properties = effect.properties
+        if (!properties) continue
+        for (const propertyId of Object.keys(properties)) {
+          pushBinding(
+            fields,
+            `effects[${index}].properties.${propertyId}`,
+            properties[propertyId],
+            manualEffect?.properties?.[propertyId],
+          )
+        }
+        continue
+      }
+      const fieldName = key as EffectKeyframeFieldName
+      const binding = effect[fieldName]
+      if (!binding || !isBinding(binding)) continue
+      pushBinding(fields, `effects[${index}].${key}`, binding, manualEffect?.[fieldName])
+    }
+  }
+}
+
+function pushBinding(
+  fields: DebugMotionField[],
+  field: string,
+  binding: KeyframeBinding | undefined,
+  manual: ManualKeyframeBinding | undefined,
+): void {
+  if (!binding || binding.tracks.length === 0) return
+  const baseValue = copyKeyframeValue(binding.baseValue)
+  const entry: DebugMotionField = {
+    field,
+    baseValue,
+    timelineDuration: binding.timelineDuration,
+    tracks: binding.tracks.map(copyTrack),
+  }
+  if (manual) {
+    const manualBaseValue = copyKeyframeValue(manual.baseValue)
+    if (JSON.stringify(manualBaseValue) !== JSON.stringify(baseValue)) entry.manualBaseValue = manualBaseValue
+  }
+  fields.push(entry)
+}
+
+function isManualBinding(value: object | undefined): value is ManualKeyframeBinding {
+  return !!value && 'keyframes' in value && 'baseValue' in value && !('tracks' in value)
+}
+
+function copyTrack(track: ManualKeyframeTrack): DebugMotionTrack {
+  return {
+    id: track.id,
+    keyframeOperation: track.keyframeOperation,
+    keyframes: track.keyframes.map((keyframe) => ({
+      id: keyframe.id,
+      timelinePosition: keyframe.timelinePosition,
+      value: copyKeyframeValue(keyframe.value),
+      easing: copyEasing(keyframe.easing),
+    })),
+  }
+}
+
+function copyStyle(style: AppliedAnimationStyle): DebugStyle {
+  const copy: DebugStyle = {
+    type: style.type,
+    name: style.name,
+    styleId: style.styleId,
+    id: style.id,
+  }
+  if (style.timelineOffset !== undefined) copy.timelineOffset = style.timelineOffset
+  if (style.type === 'FIGMA') {
+    if (style.description !== undefined) copy.description = style.description
+    if (style.duration !== undefined) copy.duration = style.duration
+    if (style.props) {
+      const props = copyProps(style.props)
+      if (props) copy.props = props
+    }
+  }
+  return copy
+}
+
+function copyProps(props: { [key: string]: AnimationStylePropValue }): Record<string, DebugPropValue> | undefined {
+  const copy: Record<string, DebugPropValue> = {}
+  for (const key of Object.keys(props)) {
+    const value = props[key]
+    if (value === undefined) continue
+    copy[key] = copyPropValue(value)
+  }
+  return Object.keys(copy).length > 0 ? copy : undefined
+}
+
+function copyPropValue(value: AnimationStylePropValue): DebugPropValue {
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return value
+  return copyEasing(value)
+}
+
+function copyEasing(easing: MotionEasing | VariableAlias): DebugEasing {
+  if (easing.type === 'VARIABLE_ALIAS') return { type: 'VARIABLE_ALIAS', id: easing.id }
+  const copy: DebugEasing = { type: easing.type }
+  const bezier = easing.easingFunctionCubicBezier
+  if (bezier) copy.cubicBezier = { x1: bezier.x1, y1: bezier.y1, x2: bezier.x2, y2: bezier.y2 }
+  const bounce = easing.easingFunctionSpring?.bounce
+  if (bounce !== undefined) copy.bounce = bounce
+  return copy
+}
+
+function copyKeyframeValue(value: KeyframeValue): DebugKeyframeValue {
+  switch (value.type) {
+    case 'FLOAT':
+      return { type: 'FLOAT', value: value.value }
+    case 'BOOL':
+      return { type: 'BOOL', value: value.value }
+    case 'TEXT_DATA':
+      return { type: 'TEXT_DATA', value: value.value }
+    case 'VECTOR':
+      return { type: 'VECTOR', value: { x: value.value.x, y: value.value.y } }
+    case 'COLOR':
+      return { type: 'COLOR', value: { r: value.value.r, g: value.value.g, b: value.value.b, a: value.value.a } }
+    case 'CIRCLE':
+      return { type: 'CIRCLE', value: { x: value.value.x, y: value.value.y, radius: value.value.radius } }
+    case 'LINE':
+      return {
+        type: 'LINE',
+        value: { x: value.value.x, y: value.value.y, x2: value.value.x2, y2: value.value.y2 },
+      }
+    case 'CIRCLE_POINT':
+      return {
+        type: 'CIRCLE_POINT',
+        value: { x: value.value.x, y: value.value.y, radius: value.value.radius, angle: value.value.angle },
+      }
+    case 'COLOR_POINT':
+      return {
+        type: 'COLOR_POINT',
+        value: {
+          x: value.value.x,
+          y: value.value.y,
+          color: { r: value.value.color.r, g: value.value.color.g, b: value.value.color.b, a: value.value.color.a },
+        },
+      }
+    default: {
+      const unreachable: never = value
+      throw new Error(`Unsupported keyframe value ${(unreachable as KeyframeValue).type}.`)
+    }
+  }
 }
 
 function debugNode(item: PreparedNode, write: FrameWrite): DebugNode {
