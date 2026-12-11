@@ -132,6 +132,7 @@ interface EffectChannel {
   offsetX?: KeyframeBinding
   offsetY?: KeyframeBinding
   radius?: KeyframeBinding
+  startRadius?: KeyframeBinding
   spread?: KeyframeBinding
   color?: KeyframeBinding
 }
@@ -488,6 +489,12 @@ function sampleEffect(effect: EffectChannel, time: number, label: string): Effec
   if (effect.radius) {
     write.radius = expectFloat(sampleBinding(effect.radius, time, `${where}.RADIUS`), `${where}.RADIUS`)
   }
+  if (effect.startRadius) {
+    write.startRadius = expectFloat(
+      sampleBinding(effect.startRadius, time, `${where}.START_RADIUS`),
+      `${where}.START_RADIUS`,
+    )
+  }
   if (effect.spread) {
     write.spread = expectFloat(sampleBinding(effect.spread, time, `${where}.SPREAD`), `${where}.SPREAD`)
   }
@@ -796,10 +803,14 @@ function collectEffects(
   return supported
 }
 
-function effectFieldAccepted(effect: Effect, field: string): field is 'OFFSET_X' | 'OFFSET_Y' | 'RADIUS' | 'SPREAD' | 'COLOR' {
+function effectFieldAccepted(
+  effect: Effect,
+  field: string,
+): field is 'OFFSET_X' | 'OFFSET_Y' | 'RADIUS' | 'SPREAD' | 'COLOR' | 'START_RADIUS' {
   if (effect.type === 'DROP_SHADOW' || effect.type === 'INNER_SHADOW') return SHADOW_FIELDS.has(field as EffectKeyframeFieldName)
   if (effect.type === 'LAYER_BLUR' || effect.type === 'BACKGROUND_BLUR') {
-    return field === 'RADIUS' && effect.blurType !== 'PROGRESSIVE'
+    if (effect.blurType === 'PROGRESSIVE') return field === 'RADIUS' || field === 'START_RADIUS'
+    return field === 'RADIUS'
   }
   return false
 }
@@ -807,22 +818,23 @@ function effectFieldAccepted(effect: Effect, field: string): field is 'OFFSET_X'
 function effectSkipNote(effect: Effect, field: string, index: string, label: string): string {
   if (
     (effect.type === 'LAYER_BLUR' || effect.type === 'BACKGROUND_BLUR') &&
-    effect.blurType === 'PROGRESSIVE' &&
-    field === 'RADIUS'
+    effect.blurType !== 'PROGRESSIVE' &&
+    field === 'START_RADIUS'
   ) {
-    return `Skipped progressive blur effects[${index}].RADIUS on ${label}.`
+    return `Skipped normal blur effects[${index}].START_RADIUS on ${label}.`
   }
   return `Skipped effects[${index}].${field} on ${label}.`
 }
 
 function assignEffectField(
   channel: EffectChannel,
-  field: 'OFFSET_X' | 'OFFSET_Y' | 'RADIUS' | 'SPREAD' | 'COLOR',
+  field: 'OFFSET_X' | 'OFFSET_Y' | 'RADIUS' | 'SPREAD' | 'COLOR' | 'START_RADIUS',
   binding: KeyframeBinding,
 ): void {
   if (field === 'OFFSET_X') channel.offsetX = binding
   else if (field === 'OFFSET_Y') channel.offsetY = binding
   else if (field === 'RADIUS') channel.radius = binding
+  else if (field === 'START_RADIUS') channel.startRadius = binding
   else if (field === 'SPREAD') channel.spread = binding
   else channel.color = binding
 }
@@ -1107,6 +1119,9 @@ interface DebugEffect {
   blurType?: string
   offset?: { x: number; y: number }
   radius?: number
+  startRadius?: number
+  startOffset?: { x: number; y: number }
+  endOffset?: { x: number; y: number }
   spread?: number
   color?: RGBA
 }
@@ -1279,7 +1294,8 @@ const DEBUG_HEADER = `// MotionSeq debug log.
 //         Values below 0 are clamped to 0.
 //     gridRowGap, gridColumnGap: only written when layoutMode is GRID. Values below 0 are clamped to 0.
 //     effects: one entry per animated effect index.
-//         offsetX, offsetY: shadow offset in pixels. radius: shadow or normal blur radius, clamped to 0.
+//         offsetX, offsetY: shadow offset in pixels. radius: shadow or blur radius, clamped to 0.
+//         startRadius: progressive blur start radius, clamped to 0. Omitted when that radius was not sampled.
 //         spread: shadow spread, negative allowed. color r/g/b/a are written to effect.color and clamped to 0-1.
 //     pathTrimStart, pathTrimEnd: sampled trim along the path, before clamping to 0-1.
 //         A missing start is written as 0 and a missing end as 1. The end must not be less than the start.
@@ -1307,7 +1323,8 @@ const DEBUG_HEADER = `// MotionSeq debug log.
 //     layoutMode, layoutWrap, itemSpacing, counterAxisSpacing, padding, grid gaps:
 //         Read back only when that auto-layout field applies. Omitted otherwise.
 //     effects: type and visible. Shadows include offset, radius, spread, and color. Blurs include blurType and radius.
-//         Other effect types include radius when they have one.
+//         A progressive blur also includes startRadius, startOffset, and endOffset. The offsets are the rest
+//         direction and are not sampled. Other effect types include radius when they have one.
 //     dashPattern: read back when this frame had path trim. A partial window reads back []. When strokesHidden
 //         is true, this is the dash left in place. Omitted when the frame did not write path trim.`
 
@@ -1647,6 +1664,7 @@ function copyEffect(effect: EffectWrite): EffectWrite {
     ...(effect.offsetX !== undefined ? { offsetX: effect.offsetX } : {}),
     ...(effect.offsetY !== undefined ? { offsetY: effect.offsetY } : {}),
     ...(effect.radius !== undefined ? { radius: effect.radius } : {}),
+    ...(effect.startRadius !== undefined ? { startRadius: effect.startRadius } : {}),
     ...(effect.spread !== undefined ? { spread: effect.spread } : {}),
     ...(effect.color ? { color: { ...effect.color } } : {}),
   }
@@ -1736,6 +1754,11 @@ function plainEffects(effects: readonly Effect[]): DebugEffect[] {
     if (effect.type === 'LAYER_BLUR' || effect.type === 'BACKGROUND_BLUR') {
       plain.blurType = effect.blurType
       plain.radius = effect.radius
+      if (effect.blurType === 'PROGRESSIVE') {
+        plain.startRadius = effect.startRadius
+        plain.startOffset = { x: effect.startOffset.x, y: effect.startOffset.y }
+        plain.endOffset = { x: effect.endOffset.x, y: effect.endOffset.y }
+      }
       return plain
     }
     if ('radius' in effect && typeof effect.radius === 'number') plain.radius = effect.radius

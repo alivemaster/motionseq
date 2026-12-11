@@ -23,6 +23,7 @@ export interface EffectWrite {
   offsetX?: number
   offsetY?: number
   radius?: number
+  startRadius?: number
   spread?: number
   color?: RGBA
 }
@@ -511,7 +512,7 @@ function patchEffect(effect: Effect, write: EffectWrite, where: string): Effect 
   const label = `${where} effects[${write.index}]`
   if (effect.type === 'DROP_SHADOW' || effect.type === 'INNER_SHADOW') return patchShadow(effect, write, label)
   if (effect.type === 'LAYER_BLUR' || effect.type === 'BACKGROUND_BLUR') return patchBlur(effect, write, label)
-  throw new Error(`${label} is ${effect.type}. This step only writes drop shadow, inner shadow, and normal blur.`)
+  throw new Error(`${label} is ${effect.type}. This step only writes drop shadow, inner shadow, and blur.`)
 }
 
 function patchShadow(
@@ -533,17 +534,28 @@ function patchShadow(
 }
 
 function patchBlur(effect: BlurEffect, write: EffectWrite, label: string): BlurEffect {
-  if (effect.blurType === 'PROGRESSIVE') {
-    throw new Error(`${label} is a progressive blur. This step only writes a normal blur radius.`)
-  }
   if (write.offsetX !== undefined || write.offsetY !== undefined || write.spread !== undefined || write.color) {
     throw new Error(`${label} is a ${effect.type} and cannot take shadow fields.`)
   }
-  const rest = withoutBindings(effect)
+  const radius = write.radius !== undefined ? clampMinZero(write.radius, `${label} radius`) : effect.radius
+  if (effect.blurType === 'PROGRESSIVE') {
+    return {
+      ...withoutBindings(effect),
+      blurType: 'PROGRESSIVE',
+      radius,
+      startRadius:
+        write.startRadius !== undefined
+          ? clampMinZero(write.startRadius, `${label} start radius`)
+          : effect.startRadius,
+    }
+  }
+  if (write.startRadius !== undefined) {
+    throw new Error(`${label} is a normal blur and cannot take a start radius.`)
+  }
   return {
-    ...rest,
+    ...withoutBindings(effect),
     blurType: 'NORMAL',
-    radius: write.radius !== undefined ? clampMinZero(write.radius, `${label} radius`) : effect.radius,
+    radius,
   }
 }
 
