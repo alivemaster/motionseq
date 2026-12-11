@@ -63,6 +63,7 @@ const sandboxOptions: esbuild.BuildOptions = {
   format: 'iife',
   target: 'es2020',
   outfile: 'dist/main.js',
+  minify: !watchMode,
   logLevel: 'info',
 }
 
@@ -72,6 +73,7 @@ const uiOptions: esbuild.BuildOptions = {
   format: 'iife',
   target: 'es2020',
   write: false,
+  minify: !watchMode,
   plugins: [uiPlugin],
   logLevel: 'info',
 }
