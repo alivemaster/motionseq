@@ -71,6 +71,8 @@ export interface ExportFrameMessage {
   count: number
   frame: number
   frameCount: number
+  row: number
+  rowCount: number
   scale: number
   fps: number
   format: ImageFormat

@@ -54,7 +54,7 @@ controls.action.addEventListener('click', () => {
   begun = false
   closePopups()
   setBusy(true)
-  controls.status.textContent = exportStatus(0, leadingFrameCount())
+  controls.status.textContent = pendingExportStatus()
   parent.postMessage({ pluginMessage: parsed.request }, '*')
 })
 
@@ -121,7 +121,7 @@ window.onmessage = (event: MessageEvent<{ pluginMessage?: UiMessage }>) => {
     session = new ZipSession(message.zipName, (error) => {
       failExport(error)
     })
-    controls.status.textContent = exportStatus(0, leadingFrameCount())
+    controls.status.textContent = pendingExportStatus()
     return
   }
   if (message.type === 'export-frame') {
@@ -307,7 +307,7 @@ function appendRow(row: ExportItem): void {
 
   const body = document.createElement('div')
   body.className = 'row-popup-body'
-  const prefix = labeledField('Prefix', textInput('prefix', 'Frame name'))
+  const prefix = labeledField('Prefix', textInput('prefix', '(Frame name)'))
   const suffix = labeledField('Suffix', textInput('suffix', 'Suffix'))
   const connector = labeledField('Connector', comboInput('connector', 'Connector', ['None', '-', '_']))
   const start = labeledField('Start', textInput('start', ''))
@@ -498,7 +498,7 @@ async function acceptFrame(message: ExportFrameMessage, ticket: number): Promise
   }
   if (ticket !== live || !session) return
   session.add(message.name, bytes)
-  controls.status.textContent = exportStatus(message.frame, message.frameCount)
+  controls.status.textContent = exportStatus(message.frame, message.frameCount, message.row, message.rowCount)
   postAck(message)
 }
 
@@ -608,14 +608,21 @@ function showCount(): void {
   controls.status.textContent = `${counted.frames} frames, ${counted.images} images`
 }
 
-function exportStatus(frame: number, total: number): string {
-  return `Exporting ${frame} of ${total}`
+function pendingExportStatus(): string {
+  const leading = leadingExport()
+  return exportStatus(0, leading.frames, 1, leading.rows)
 }
 
-function leadingFrameCount(): number {
+function exportStatus(frame: number, total: number, row: number, rows: number): string {
+  const progress = `Exporting ${frame} of ${total}...`
+  if (rows < 2) return progress
+  return `(${row} of ${rows}) ${progress}`
+}
+
+function leadingExport(): { frames: number; rows: number } {
   const frames = summary?.frames ?? []
   const parsed = requestFromForm(readForm())
-  if ('error' in parsed) return 0
+  if ('error' in parsed) return { frames: 0, rows: 1 }
   const locked = parsed.request.itemsLocked ? parsed.request.items : null
   for (const frame of frames) {
     if (skipReason(frame, locked)) continue
@@ -623,9 +630,9 @@ function leadingFrameCount(): number {
     const first = rows[0]
     const duration = frame.duration
     if (!first || duration === null) continue
-    return frameCount(duration, first.fps)
+    return { frames: frameCount(duration, first.fps), rows: rows.length }
   }
-  return 0
+  return { frames: 0, rows: 1 }
 }
 
 function setBusy(busy: boolean): void {

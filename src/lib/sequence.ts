@@ -27,6 +27,8 @@ export interface ExportHandlers {
     count: number
     frame: number
     frameCount: number
+    row: number
+    rowCount: number
     scale: number
     fps: number
     format: ImageFormat
@@ -276,7 +278,9 @@ async function exportBoard(
     const ignoresBackground = board.runs.some((run) => clearsBackground(run.item))
     const savedFill = keepsBackground && ignoresBackground ? readFrameFill(clone, board.name) : null
     let transparent = false
-    for (const run of board.runs) {
+    for (let runIndex = 0; runIndex < board.runs.length; runIndex += 1) {
+      const run = board.runs[runIndex]
+      if (!run) continue
       if (clearsBackground(run.item)) {
         if (!transparent) {
           await clearFrameFill(clone)
@@ -313,6 +317,8 @@ async function exportBoard(
           count,
           frame: frameIndex + 1,
           frameCount: run.times.length,
+          row: runIndex + 1,
+          rowCount: board.runs.length,
           scale: run.item.scale,
           fps: run.item.fps,
           format: run.item.format,
