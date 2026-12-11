@@ -27,7 +27,34 @@ export interface EffectWrite {
   color?: RGBA
 }
 
+import {
+  circleHandles,
+  circlePointHandles,
+  gradientPosition,
+  handlesFromTransform,
+  lineHandles,
+  readId,
+  transformFromHandles,
+} from './gradient'
 import { singleContour, trimOrder, trimStroke, type TrimStep } from './trim'
+
+export interface GradientStopWrite {
+  id?: string
+  baseX: number
+  baseY: number
+  x: number
+  y: number
+  color: RGBA
+}
+
+export interface PaintWrite {
+  index: number
+  color?: RGBA
+  line?: { x: number; y: number; x2: number; y2: number }
+  circle?: { x: number; y: number; radius: number }
+  circlePoint?: { x: number; y: number; radius: number; angle: number }
+  stops?: GradientStopWrite[]
+}
 
 export interface FrameWrite {
   translation?: Vector
@@ -37,8 +64,8 @@ export interface FrameWrite {
   scaleX?: number
   scaleY?: number
   opacity?: number
-  fills?: { index: number; color: RGBA }[]
-  strokes?: { index: number; color: RGBA }[]
+  fills?: PaintWrite[]
+  strokes?: PaintWrite[]
   cornerRadius?: number
   topLeftRadius?: number
   topRightRadius?: number
@@ -170,8 +197,8 @@ export async function applyFrame(node: SceneNode, rest: RestPose | undefined, wr
     if (!('opacity' in node)) throw new Error(`${where} cannot take opacity.`)
     node.opacity = clampUnit(write.opacity, `${where} opacity`)
   }
-  for (const fill of write.fills ?? []) writePaint(node, 'fills', fill.index, fill.color, where)
-  for (const stroke of write.strokes ?? []) writePaint(node, 'strokes', stroke.index, stroke.color, where)
+  writeSolidPaints(node, 'fills', write.fills, where)
+  writeSolidPaints(node, 'strokes', write.strokes, where)
   writeCorners(node, write, where)
   writeStrokes(node, write, where)
   writeLayout(node, write, where)
@@ -562,38 +589,175 @@ function plainColor(color: RGBA, where: string): RGBA {
   }
 }
 
-function writePaint(
+interface RestStop {
+  position: number
+  color: RGBA
+  id?: string
+}
+
+interface GradientRest {
+  transform: Transform
+  third: Vector
+  stops: RestStop[]
+}
+
+const gradientRests = new WeakMap<SceneNode, Map<string, GradientRest>>()
+const STOP_NEAR = 1e-4
+
+// Not called from applyFrame. See the note in gradient.ts.
+export function captureGradientPaint(
   node: SceneNode,
   collection: 'fills' | 'strokes',
   index: number,
-  color: RGBA,
   where: string,
 ): void {
+  const paint = paintAt(node, collection, index, where)
+  if (!isGradient(paint)) return
+  const handles = handlesFromTransform(paint.gradientTransform)
+  const third = handles?.[2]
+  if (!handles || !third) throw new Error(`${where} ${collection}[${index}] gradient handles coincide.`)
+  const stops = paint.gradientStops.map((stop) => {
+    const id = readId(stop)
+    return {
+      position: stop.position,
+      color: { r: stop.color.r, g: stop.color.g, b: stop.color.b, a: stop.color.a },
+      ...(id ? { id } : {}),
+    }
+  })
+  let saved = gradientRests.get(node)
+  if (!saved) {
+    saved = new Map()
+    gradientRests.set(node, saved)
+  }
+  saved.set(gradientKey(collection, index), {
+    transform: [
+      [paint.gradientTransform[0][0], paint.gradientTransform[0][1], paint.gradientTransform[0][2]],
+      [paint.gradientTransform[1][0], paint.gradientTransform[1][1], paint.gradientTransform[1][2]],
+    ],
+    third: { x: third.x, y: third.y },
+    stops,
+  })
+}
+
+function writeSolidPaints(
+  node: SceneNode,
+  collection: 'fills' | 'strokes',
+  writes: PaintWrite[] | undefined,
+  where: string,
+): void {
+  if (!writes || writes.length === 0) return
+  const paints = readPaints(node, collection, where)
+  const next = paints.slice()
+  for (const write of writes) {
+    const color = write.color
+    if (!color) throw new Error(`${where} ${collection}[${write.index}] is not a solid color.`)
+    const paint = next[write.index]
+    if (!paint) throw new Error(`${where} has no ${collection}[${write.index}].`)
+    next[write.index] = solidPaint(paint, color, `${where} ${collection}[${write.index}]`)
+  }
+  assignPaints(node, collection, next, where)
+}
+
+// Not called from applyFrame. Writes handles and stops once a native gradient track exists.
+export function writePaintList(
+  node: SceneNode,
+  collection: 'fills' | 'strokes',
+  writes: PaintWrite[] | undefined,
+  where: string,
+): void {
+  if (!writes || writes.length === 0) return
+  const paints = readPaints(node, collection, where)
+  const next = paints.slice()
+  for (const write of writes) {
+    const paint = next[write.index]
+    if (!paint) throw new Error(`${where} has no ${collection}[${write.index}].`)
+    next[write.index] = paintForWrite(node, collection, paint, write, where)
+  }
+  assignPaints(node, collection, next, where)
+}
+
+function assignPaints(node: SceneNode, collection: 'fills' | 'strokes', paints: Paint[], where: string): void {
   if (collection === 'fills') {
-    if (!('fills' in node)) throw new Error(`${where} has no fills.`)
-    if (node.fills === figma.mixed) throw new Error(`${where} fills are mixed.`)
-    node.fills = replacePaint(node.fills, index, color, where, collection)
+    if (!('fills' in node) || node.fills === figma.mixed) throw new Error(`${where} fills are mixed.`)
+    node.fills = paints
     return
   }
   if (!('strokes' in node)) throw new Error(`${where} has no strokes.`)
-  node.strokes = replacePaint(node.strokes, index, color, where, collection)
+  node.strokes = paints
 }
 
-function replacePaint(
-  paints: readonly Paint[],
-  index: number,
-  color: RGBA,
+function paintForWrite(
+  node: SceneNode,
+  collection: 'fills' | 'strokes',
+  paint: Paint,
+  write: PaintWrite,
   where: string,
-  collection: string,
-): Paint[] {
-  const paint = paints[index]
-  if (!paint) throw new Error(`${where} has no ${collection}[${index}].`)
-  if (paint.type !== 'SOLID') {
-    throw new Error(`${where} ${collection}[${index}] is ${paint.type}. This step only writes solid colors.`)
+): Paint {
+  const label = `${where} ${collection}[${write.index}]`
+  if (write.line && write.circle) throw new Error(`${label} has two gradient handle tracks.`)
+  if (write.line && write.circlePoint) throw new Error(`${label} has two gradient handle tracks.`)
+  if (write.circle && write.circlePoint) throw new Error(`${label} has two gradient handle tracks.`)
+  const gradient = Boolean(write.line || write.circle || write.circlePoint || write.stops)
+  if (write.color && gradient) throw new Error(`${label} has both a color track and a gradient track.`)
+  if (write.color) return solidPaint(paint, write.color, label)
+  if (!gradient) return paint
+  if (paint.type === 'SOLID') throw new Error(`${label} is SOLID and cannot take a ${gradientName(write)}.`)
+  if (!isGradient(paint)) throw new Error(`${label} is ${paint.type}. This step does not write that paint.`)
+  if (write.line && paint.type !== 'GRADIENT_LINEAR') throw new Error(`${label} is ${paint.type} and cannot take a LINE.`)
+  if (write.circle && paint.type !== 'GRADIENT_RADIAL' && paint.type !== 'GRADIENT_DIAMOND') {
+    throw new Error(`${label} is ${paint.type} and cannot take a CIRCLE.`)
   }
-  const label = `${where} ${collection}[${index}]`
-  const next = paints.slice()
-  next[index] = {
+  if (write.circlePoint && paint.type !== 'GRADIENT_ANGULAR') {
+    throw new Error(`${label} is ${paint.type} and cannot take a CIRCLE_POINT.`)
+  }
+  const rest = gradientRests.get(node)?.get(gradientKey(collection, write.index))
+  if (!rest) throw new Error(`${label} has no rest gradient.`)
+  const transform = gradientTransformFor(write, rest, label)
+  const stops = rest.stops.map(copyRestStop)
+  const used = new Set<number>()
+  for (const stop of write.stops ?? []) {
+    const index = matchStop(rest, stop, label)
+    if (used.has(index)) throw new Error(`${label} has two tracks for the same gradient stop.`)
+    used.add(index)
+    stops[index] = {
+      position: clampUnit(gradientPosition(transform, finitePoint(stop.x, stop.y, `${label} color point`)), `${label} stop position`),
+      color: plainColor(stop.color, label),
+    }
+  }
+  return { ...paint, gradientTransform: transform, gradientStops: stops }
+}
+
+function gradientTransformFor(write: PaintWrite, rest: GradientRest, label: string): Transform {
+  let handles: [Vector, Vector, Vector] | null = null
+  if (write.line) handles = lineHandles(finiteLine(write.line, label), rest.third)
+  else if (write.circle) handles = circleHandles(finiteCircle(write.circle, label), rest.third)
+  else if (write.circlePoint) handles = circlePointHandles(finiteCirclePoint(write.circlePoint, label), rest.third)
+  if (!handles) return rest.transform
+  const transform = transformFromHandles(handles)
+  if (!transform) throw new Error(`${label} gradient handles coincide.`)
+  return transform
+}
+
+function matchStop(rest: GradientRest, stop: GradientStopWrite, where: string): number {
+  if (stop.id) {
+    const hits = rest.stops.flatMap((candidate, index) => (candidate.id === stop.id ? [index] : []))
+    if (hits.length > 1) throw new Error(`${where} has two gradient stops with id ${stop.id}.`)
+    const found = hits[0]
+    if (found === undefined) throw new Error(`${where} has no gradient stop with id ${stop.id}.`)
+    return found
+  }
+  const base = finitePoint(stop.baseX, stop.baseY, `${where} color point base`)
+  const position = gradientPosition(rest.transform, base)
+  const hits = rest.stops.flatMap((candidate, index) => (Math.abs(candidate.position - position) <= STOP_NEAR ? [index] : []))
+  if (hits.length > 1) throw new Error(`${where} has two gradient stops at the same position.`)
+  const found = hits[0]
+  if (found === undefined) throw new Error(`${where} has no gradient stop at the track's rest position.`)
+  return found
+}
+
+function solidPaint(paint: Paint, color: RGBA, label: string): Paint {
+  if (paint.type !== 'SOLID') throw new Error(`${label} is ${paint.type} and cannot take a COLOR.`)
+  return {
     ...paint,
     color: {
       r: clampUnit(color.r, label),
@@ -602,7 +766,88 @@ function replacePaint(
     },
     opacity: clampUnit(color.a, label),
   }
-  return next
+}
+
+function copyRestStop(stop: RestStop): ColorStop {
+  return {
+    position: stop.position,
+    color: { r: stop.color.r, g: stop.color.g, b: stop.color.b, a: stop.color.a },
+  }
+}
+
+function gradientName(write: PaintWrite): string {
+  if (write.line) return 'LINE'
+  if (write.circle) return 'CIRCLE'
+  if (write.circlePoint) return 'CIRCLE_POINT'
+  return 'COLOR_POINT'
+}
+
+function isGradient(paint: Paint): paint is GradientPaint {
+  return (
+    paint.type === 'GRADIENT_LINEAR' ||
+    paint.type === 'GRADIENT_RADIAL' ||
+    paint.type === 'GRADIENT_ANGULAR' ||
+    paint.type === 'GRADIENT_DIAMOND'
+  )
+}
+
+function readPaints(node: SceneNode, collection: 'fills' | 'strokes', where: string): readonly Paint[] {
+  if (collection === 'fills') {
+    if (!('fills' in node)) throw new Error(`${where} has no fills.`)
+    if (node.fills === figma.mixed) throw new Error(`${where} fills are mixed.`)
+    return node.fills
+  }
+  if (!('strokes' in node)) throw new Error(`${where} has no strokes.`)
+  return node.strokes
+}
+
+function paintAt(node: SceneNode, collection: 'fills' | 'strokes', index: number, where: string): Paint {
+  const paint = readPaints(node, collection, where)[index]
+  if (!paint) throw new Error(`${where} has no ${collection}[${index}].`)
+  return paint
+}
+
+function gradientKey(collection: 'fills' | 'strokes', index: number): string {
+  return `${collection}:${index}`
+}
+
+function finiteLine(
+  line: { x: number; y: number; x2: number; y2: number },
+  where: string,
+): { x: number; y: number; x2: number; y2: number } {
+  return {
+    x: finiteNumber(line.x, `${where} line x`),
+    y: finiteNumber(line.y, `${where} line y`),
+    x2: finiteNumber(line.x2, `${where} line x2`),
+    y2: finiteNumber(line.y2, `${where} line y2`),
+  }
+}
+
+function finiteCircle(
+  circle: { x: number; y: number; radius: number },
+  where: string,
+): { x: number; y: number; radius: number } {
+  return {
+    x: finiteNumber(circle.x, `${where} circle x`),
+    y: finiteNumber(circle.y, `${where} circle y`),
+    radius: finiteNumber(circle.radius, `${where} circle radius`),
+  }
+}
+
+function finiteCirclePoint(
+  point: { x: number; y: number; radius: number; angle: number },
+  where: string,
+): { x: number; y: number; radius: number; angle: number } {
+  return {
+    x: finiteNumber(point.x, `${where} circle x`),
+    y: finiteNumber(point.y, `${where} circle y`),
+    radius: finiteNumber(point.radius, `${where} circle radius`),
+    angle: finiteNumber(point.angle, `${where} circle angle`),
+  }
+}
+
+function finitePoint(x: number, y: number, where: string): Vector {
+  return { x: finiteNumber(x, `${where} x`), y: finiteNumber(y, `${where} y`) }
 }
 
 function readAspect(node: SceneNode): Vector | null {

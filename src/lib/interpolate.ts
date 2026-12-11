@@ -1,5 +1,7 @@
 // Sample a manual track at time t. Easing is the curve on the keyframe being arrived at.
 
+import { readId } from './gradient'
+
 // Prototype preset springs. Motion keeps bounce = 1 − damping ratio, and caps the ratio at 1.
 const SPRING_PRESET_PHYSICS = {
   GENTLE: { mass: 1, stiffness: 100, damping: 15 },
@@ -152,8 +154,23 @@ function sameKeyframeValue(a: KeyframeValue, b: KeyframeValue): boolean {
   if (a.type !== b.type) return false
   if (a.type === 'FLOAT' && b.type === 'FLOAT') return near(a.value, b.value)
   if (a.type === 'VECTOR' && b.type === 'VECTOR') return near(a.value.x, b.value.x) && near(a.value.y, b.value.y)
-  if (a.type === 'COLOR' && b.type === 'COLOR') {
-    return near(a.value.r, b.value.r) && near(a.value.g, b.value.g) && near(a.value.b, b.value.b) && near(a.value.a, b.value.a)
+  if (a.type === 'COLOR' && b.type === 'COLOR') return sameColor(a.value, b.value)
+  if (a.type === 'LINE' && b.type === 'LINE') {
+    return near(a.value.x, b.value.x) && near(a.value.y, b.value.y) && near(a.value.x2, b.value.x2) && near(a.value.y2, b.value.y2)
+  }
+  if (a.type === 'CIRCLE' && b.type === 'CIRCLE') {
+    return near(a.value.x, b.value.x) && near(a.value.y, b.value.y) && near(a.value.radius, b.value.radius)
+  }
+  if (a.type === 'CIRCLE_POINT' && b.type === 'CIRCLE_POINT') {
+    return (
+      near(a.value.x, b.value.x) &&
+      near(a.value.y, b.value.y) &&
+      near(a.value.radius, b.value.radius) &&
+      near(a.value.angle, b.value.angle)
+    )
+  }
+  if (a.type === 'COLOR_POINT' && b.type === 'COLOR_POINT') {
+    return near(a.value.x, b.value.x) && near(a.value.y, b.value.y) && sameColor(a.value.color, b.value.color) && readId(a.value) === readId(b.value)
   }
   if (a.type === 'BOOL' && b.type === 'BOOL') return a.value === b.value
   if (a.type === 'TEXT_DATA' && b.type === 'TEXT_DATA') return a.value === b.value
@@ -281,13 +298,48 @@ function combine(
     }
   }
   if (base.type === 'COLOR' && sample.type === 'COLOR') {
+    return { type: 'COLOR', value: mixColor(operation, base.value, sample.value) }
+  }
+  // Gradient values interpolate here. The export path does not write them; see sequence.ts.
+  if (base.type === 'LINE' && sample.type === 'LINE') {
     return {
-      type: 'COLOR',
+      type: 'LINE',
       value: {
-        r: operation === 'OFFSET' ? base.value.r + sample.value.r : base.value.r * sample.value.r,
-        g: operation === 'OFFSET' ? base.value.g + sample.value.g : base.value.g * sample.value.g,
-        b: operation === 'OFFSET' ? base.value.b + sample.value.b : base.value.b * sample.value.b,
-        a: operation === 'OFFSET' ? base.value.a + sample.value.a : base.value.a * sample.value.a,
+        x: mix(operation, base.value.x, sample.value.x),
+        y: mix(operation, base.value.y, sample.value.y),
+        x2: mix(operation, base.value.x2, sample.value.x2),
+        y2: mix(operation, base.value.y2, sample.value.y2),
+      },
+    }
+  }
+  if (base.type === 'CIRCLE' && sample.type === 'CIRCLE') {
+    return {
+      type: 'CIRCLE',
+      value: {
+        x: mix(operation, base.value.x, sample.value.x),
+        y: mix(operation, base.value.y, sample.value.y),
+        radius: mix(operation, base.value.radius, sample.value.radius),
+      },
+    }
+  }
+  if (base.type === 'CIRCLE_POINT' && sample.type === 'CIRCLE_POINT') {
+    return {
+      type: 'CIRCLE_POINT',
+      value: {
+        x: mix(operation, base.value.x, sample.value.x),
+        y: mix(operation, base.value.y, sample.value.y),
+        radius: mix(operation, base.value.radius, sample.value.radius),
+        angle: mix(operation, base.value.angle, sample.value.angle),
+      },
+    }
+  }
+  if (base.type === 'COLOR_POINT' && sample.type === 'COLOR_POINT') {
+    return {
+      type: 'COLOR_POINT',
+      value: {
+        x: mix(operation, base.value.x, sample.value.x),
+        y: mix(operation, base.value.y, sample.value.y),
+        color: mixColor(operation, base.value.color, sample.value.color),
       },
     }
   }
@@ -311,13 +363,47 @@ function lerp(start: KeyframeValue, end: KeyframeValue, amount: number, where: s
     }
   }
   if (start.type === 'COLOR' && end.type === 'COLOR') {
+    return { type: 'COLOR', value: lerpColor(start.value, end.value, amount) }
+  }
+  if (start.type === 'LINE' && end.type === 'LINE') {
     return {
-      type: 'COLOR',
+      type: 'LINE',
       value: {
-        r: start.value.r + (end.value.r - start.value.r) * amount,
-        g: start.value.g + (end.value.g - start.value.g) * amount,
-        b: start.value.b + (end.value.b - start.value.b) * amount,
-        a: start.value.a + (end.value.a - start.value.a) * amount,
+        x: lerpNumber(start.value.x, end.value.x, amount),
+        y: lerpNumber(start.value.y, end.value.y, amount),
+        x2: lerpNumber(start.value.x2, end.value.x2, amount),
+        y2: lerpNumber(start.value.y2, end.value.y2, amount),
+      },
+    }
+  }
+  if (start.type === 'CIRCLE' && end.type === 'CIRCLE') {
+    return {
+      type: 'CIRCLE',
+      value: {
+        x: lerpNumber(start.value.x, end.value.x, amount),
+        y: lerpNumber(start.value.y, end.value.y, amount),
+        radius: lerpNumber(start.value.radius, end.value.radius, amount),
+      },
+    }
+  }
+  if (start.type === 'CIRCLE_POINT' && end.type === 'CIRCLE_POINT') {
+    return {
+      type: 'CIRCLE_POINT',
+      value: {
+        x: lerpNumber(start.value.x, end.value.x, amount),
+        y: lerpNumber(start.value.y, end.value.y, amount),
+        radius: lerpNumber(start.value.radius, end.value.radius, amount),
+        angle: lerpNumber(start.value.angle, end.value.angle, amount),
+      },
+    }
+  }
+  if (start.type === 'COLOR_POINT' && end.type === 'COLOR_POINT') {
+    return {
+      type: 'COLOR_POINT',
+      value: {
+        x: lerpNumber(start.value.x, end.value.x, amount),
+        y: lerpNumber(start.value.y, end.value.y, amount),
+        color: lerpColor(start.value.color, end.value.color, amount),
       },
     }
   }
@@ -328,6 +414,36 @@ function lerp(start: KeyframeValue, end: KeyframeValue, amount: number, where: s
     return amount >= 1 ? end : start
   }
   throw new Error(`${where} uses ${start.type}, which this step does not interpolate.`)
+}
+
+function mix(operation: 'OFFSET' | 'SCALE', base: number, sample: number): number {
+  return operation === 'OFFSET' ? base + sample : base * sample
+}
+
+function mixColor(operation: 'OFFSET' | 'SCALE', base: RGBA, sample: RGBA): RGBA {
+  return {
+    r: mix(operation, base.r, sample.r),
+    g: mix(operation, base.g, sample.g),
+    b: mix(operation, base.b, sample.b),
+    a: mix(operation, base.a, sample.a),
+  }
+}
+
+function lerpNumber(start: number, end: number, amount: number): number {
+  return start + (end - start) * amount
+}
+
+function lerpColor(start: RGBA, end: RGBA, amount: number): RGBA {
+  return {
+    r: lerpNumber(start.r, end.r, amount),
+    g: lerpNumber(start.g, end.g, amount),
+    b: lerpNumber(start.b, end.b, amount),
+    a: lerpNumber(start.a, end.a, amount),
+  }
+}
+
+function sameColor(a: RGBA, b: RGBA): boolean {
+  return near(a.r, b.r) && near(a.g, b.g) && near(a.b, b.b) && near(a.a, b.a)
 }
 
 function cubicBezierY(u: number, bezier: EasingFunctionBezier): number {

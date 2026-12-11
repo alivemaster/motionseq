@@ -7,6 +7,7 @@ import {
   scaleBlock,
   type EffectWrite,
   type FrameWrite,
+  type PaintWrite,
   type RestPose,
 } from './apply'
 import { assertEasingSupported, expectColor, expectFloat, expectVector, sampleBinding, sampleTimes } from './interpolate'
@@ -434,6 +435,9 @@ async function applyAt(item: PreparedNode, time: number): Promise<FrameWrite> {
   if (channels.opacity) {
     write.opacity = expectFloat(sampleBinding(channels.opacity, time, `${label} OPACITY`), `${label} OPACITY`)
   }
+  // Gradient handles and stops are implemented, but not sampled here. Figma Motion has no keyframe
+  // control on a native gradient, so there is no track to check a write against. A LINE, CIRCLE,
+  // CIRCLE_POINT, or COLOR_POINT value still fails this step as a non-color.
   if (channels.fills.length > 0) {
     write.fills = channels.fills.map((paint) => ({
       index: paint.index,
@@ -1624,12 +1628,8 @@ const WRITE_NUMBERS = [
 function copyWrite(write: FrameWrite): FrameWrite {
   const copy: FrameWrite = {
     ...(write.translation ? { translation: { x: write.translation.x, y: write.translation.y } } : {}),
-    ...(write.fills
-      ? { fills: write.fills.map((fill) => ({ index: fill.index, color: { ...fill.color } })) }
-      : {}),
-    ...(write.strokes
-      ? { strokes: write.strokes.map((stroke) => ({ index: stroke.index, color: { ...stroke.color } })) }
-      : {}),
+    ...(write.fills ? { fills: write.fills.map(copyPaintWrite) } : {}),
+    ...(write.strokes ? { strokes: write.strokes.map(copyPaintWrite) } : {}),
     ...(write.effects ? { effects: write.effects.map(copyEffect) } : {}),
     ...(write.dashPattern !== undefined ? { dashPattern: write.dashPattern.slice() } : {}),
     ...(write.strokesHidden ? { strokesHidden: true } : {}),
@@ -1639,6 +1639,37 @@ function copyWrite(write: FrameWrite): FrameWrite {
     if (value !== undefined) copy[key] = value
   }
   return copy
+}
+
+function copyPaintWrite(paint: PaintWrite): PaintWrite {
+  return {
+    index: paint.index,
+    ...(paint.color ? { color: { ...paint.color } } : {}),
+    ...(paint.line ? { line: { x: paint.line.x, y: paint.line.y, x2: paint.line.x2, y2: paint.line.y2 } } : {}),
+    ...(paint.circle ? { circle: { x: paint.circle.x, y: paint.circle.y, radius: paint.circle.radius } } : {}),
+    ...(paint.circlePoint
+      ? {
+          circlePoint: {
+            x: paint.circlePoint.x,
+            y: paint.circlePoint.y,
+            radius: paint.circlePoint.radius,
+            angle: paint.circlePoint.angle,
+          },
+        }
+      : {}),
+    ...(paint.stops
+      ? {
+          stops: paint.stops.map((stop) => ({
+            ...(stop.id ? { id: stop.id } : {}),
+            baseX: stop.baseX,
+            baseY: stop.baseY,
+            x: stop.x,
+            y: stop.y,
+            color: { ...stop.color },
+          })),
+        }
+      : {}),
+  }
 }
 
 function copyEffect(effect: EffectWrite): EffectWrite {
