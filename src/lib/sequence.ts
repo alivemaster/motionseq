@@ -1,4 +1,14 @@
-import { applyFrame, imageFillWindow, readRest, scaleBlock, type EffectWrite, type FrameWrite, type RestPose } from './apply'
+import {
+  applyFrame,
+  captureTrimSource,
+  imageFillWindow,
+  pathTrimBlock,
+  readRest,
+  scaleBlock,
+  type EffectWrite,
+  type FrameWrite,
+  type RestPose,
+} from './apply'
 import { assertEasingSupported, expectColor, expectFloat, expectVector, sampleBinding, sampleTimes } from './interpolate'
 import type { ExportItem, ExportRequest, FrameReport, ImageFormat, ScaleRow, SummaryMessage } from './messages'
 import { clearsBackground, fileName, foldersFor, itemFromScale, resolvedPrefix, skipReason, zipNameFor, zipPath } from './names'
@@ -70,6 +80,8 @@ interface Channels {
   paddingBottom?: KeyframeBinding
   gridRowGap?: KeyframeBinding
   gridColumnGap?: KeyframeBinding
+  pathTrimStart?: KeyframeBinding
+  pathTrimEnd?: KeyframeBinding
   fills: PaintChannel[]
   strokes: PaintChannel[]
   effects: EffectChannel[]
@@ -90,6 +102,8 @@ type FloatChannel = Exclude<
   | 'scaleY'
   | 'scaleXY'
   | 'opacity'
+  | 'pathTrimStart'
+  | 'pathTrimEnd'
 >
 
 const FLOAT_FIELDS: Partial<Record<KeyframePropertyFieldName, FloatChannel>> = {
@@ -296,7 +310,8 @@ async function exportBoard(
         if (clone.removed) throw new Error(`The temporary copy of "${board.name}" was removed.`)
         const time = run.times[frameIndex]
         if (time === undefined) continue
-        const writes = prepared.map((item) => ({ item, write: applyAt(item, time) }))
+        const writes: { item: PreparedNode; write: FrameWrite }[] = []
+        for (const item of prepared) writes.push({ item, write: await applyAt(item, time) })
         // JPG rows are encoded in the UI from this PNG. format 'JPG' would flatten alpha here.
         const bytes = await clone.exportAsync({
           format: 'PNG',
@@ -372,7 +387,7 @@ async function clearFrameFill(clone: FrameNode): Promise<void> {
   clone.fills = []
 }
 
-function applyAt(item: PreparedNode, time: number): FrameWrite {
+async function applyAt(item: PreparedNode, time: number): Promise<FrameWrite> {
   const { channels, label } = item
   const write: FrameWrite = {}
   let dx = 0
@@ -439,7 +454,19 @@ function applyAt(item: PreparedNode, time: number): FrameWrite {
     write[key] = expectFloat(sampleBinding(binding, time, `${label} ${field}`), `${label} ${field}`)
   }
   if (channels.effects.length > 0) write.effects = channels.effects.map((effect) => sampleEffect(effect, time, label))
-  applyFrame(item.node, item.rest, write, label)
+  if (channels.pathTrimStart) {
+    write.pathTrimStart = expectFloat(
+      sampleBinding(channels.pathTrimStart, time, `${label} PATH_TRIM_START`),
+      `${label} PATH_TRIM_START`,
+    )
+  }
+  if (channels.pathTrimEnd) {
+    write.pathTrimEnd = expectFloat(
+      sampleBinding(channels.pathTrimEnd, time, `${label} PATH_TRIM_END`),
+      `${label} PATH_TRIM_END`,
+    )
+  }
+  await applyFrame(item.node, item.rest, write, label)
   return write
 }
 
@@ -522,6 +549,7 @@ function pair(clone: FrameNode, plans: Plan[]): PreparedNode[] {
         plan.channels.scaleY ||
         plan.channels.scaleXY,
     )
+    if (plan.channels.pathTrimStart || plan.channels.pathTrimEnd) captureTrimSource(node, plan.label)
     return {
       node,
       label: plan.label,
@@ -596,6 +624,16 @@ function readChannels(node: SceneNode, animations: Animations, label: string, sc
         channels.opacity = binding
         supported = true
         break
+      case 'PATH_TRIM_START':
+        assertTracks(binding, where)
+        channels.pathTrimStart = binding
+        supported = true
+        break
+      case 'PATH_TRIM_END':
+        assertTracks(binding, where)
+        channels.pathTrimEnd = binding
+        supported = true
+        break
       default: {
         const floatKey = FLOAT_FIELDS[field]
         if (floatKey) {
@@ -614,6 +652,11 @@ function readChannels(node: SceneNode, animations: Animations, label: string, sc
   const scaleIssue = scaleIssueFor(node, channels, label)
   if (scaleIssue) {
     if (!scan.issue) scan.issue = scaleIssue
+    return null
+  }
+  const trimIssue = trimIssueFor(node, channels, label)
+  if (trimIssue) {
+    if (!scan.issue) scan.issue = trimIssue
     return null
   }
   return supported ? channels : null
@@ -635,6 +678,11 @@ function sampleScale(channels: Channels, label: string, time: number): { x: numb
     y = expectFloat(sampleBinding(channels.scaleY, time, `${label} SCALE_Y`), `${label} SCALE_Y`)
   }
   return { x, y }
+}
+
+function trimIssueFor(node: SceneNode, channels: Channels, label: string): string | null {
+  if (!channels.pathTrimStart && !channels.pathTrimEnd) return null
+  return pathTrimBlock(node, label)
 }
 
 function scaleIssueFor(node: SceneNode, channels: Channels, label: string): string | null {
@@ -872,7 +920,7 @@ function inspect(target: Target): Inspection {
     return empty
   }
   if (scan.plans.length === 0) {
-    empty.report.issue = `Frame "${name}" has no position, rotation, size, scale, opacity, color, corner, stroke, spacing, shadow, or blur tracks.`
+    empty.report.issue = `Frame "${name}" has no position, rotation, size, scale, opacity, color, corner, stroke, spacing, shadow, blur, or path trim tracks.`
   }
   return empty
 }
@@ -1044,6 +1092,7 @@ interface DebugPose {
   gridRowGap?: number
   gridColumnGap?: number
   effects?: DebugEffect[]
+  dashPattern?: number[]
 }
 
 interface DebugEffect {
@@ -1119,6 +1168,16 @@ const DEBUG_HEADER = `// MotionSeq debug log.
 //     effects: one entry per animated effect index.
 //         offsetX, offsetY: shadow offset in pixels. radius: shadow or normal blur radius, clamped to 0.
 //         spread: shadow spread, negative allowed. color r/g/b/a are written to effect.color and clamped to 0-1.
+//     pathTrimStart, pathTrimEnd: sampled trim along the path, before clamping to 0-1.
+//         A missing start is written as 0 and a missing end as 1. The end must not be less than the start.
+//         The window is cut from the rest network, then scaled with this frame's width and height.
+//     dashPattern: dash lengths written this frame, in pixels. A full window (0 and 1) writes the original
+//         pattern and restores the rest path. A partial window writes []: the visible dashes are already
+//         separate pieces of the path, and dashing them again would double the pattern.
+//         Omitted when the window shows no ink. strokesHidden is then true: stroke paints are hidden, and
+//         the path and dash already on the node are left in place. The next frame restores stroke visibility
+//         from after motion was removed.
+//     strokesHidden: true when this frame hides the stroke because the trim window shows no ink.
 // nodes[].pose
 //     Properties read back from the temporary copy after the write and after exportAsync.
 //     These are the static values the PNG used, before the UI encodes a JPG.
@@ -1135,17 +1194,28 @@ const DEBUG_HEADER = `// MotionSeq debug log.
 //     layoutMode, layoutWrap, itemSpacing, counterAxisSpacing, padding, grid gaps:
 //         Read back only when that auto-layout field applies. Omitted otherwise.
 //     effects: type and visible. Shadows include offset, radius, spread, and color. Blurs include blurType and radius.
-//         Other effect types include radius when they have one.`
+//         Other effect types include radius when they have one.
+//     dashPattern: read back when this frame had path trim. A partial window reads back []. When strokesHidden
+//         is true, this is the dash left in place. Omitted when the frame did not write path trim.`
 
 function debugText(frames: DebugFrame[]): string {
   return `${DEBUG_HEADER}\n${JSON.stringify(frames, null, 2)}\n`
 }
 
 function debugNode(item: PreparedNode, write: FrameWrite): DebugNode {
+  const pose = readPose(item.node)
+  if (
+    write.pathTrimStart !== undefined ||
+    write.pathTrimEnd !== undefined ||
+    write.dashPattern !== undefined ||
+    write.strokesHidden
+  ) {
+    if ('dashPattern' in item.node) pose.dashPattern = [...item.node.dashPattern]
+  }
   const node: DebugNode = {
     label: item.label,
     write: copyWrite(write),
-    pose: readPose(item.node),
+    pose,
   }
   if (item.rest) node.rest = copyRest(item.rest)
   return node
@@ -1191,6 +1261,8 @@ const WRITE_NUMBERS = [
   'paddingBottom',
   'gridRowGap',
   'gridColumnGap',
+  'pathTrimStart',
+  'pathTrimEnd',
 ] as const
 
 function copyWrite(write: FrameWrite): FrameWrite {
@@ -1203,6 +1275,8 @@ function copyWrite(write: FrameWrite): FrameWrite {
       ? { strokes: write.strokes.map((stroke) => ({ index: stroke.index, color: { ...stroke.color } })) }
       : {}),
     ...(write.effects ? { effects: write.effects.map(copyEffect) } : {}),
+    ...(write.dashPattern !== undefined ? { dashPattern: write.dashPattern.slice() } : {}),
+    ...(write.strokesHidden ? { strokesHidden: true } : {}),
   }
   for (const key of WRITE_NUMBERS) {
     const value = write[key]

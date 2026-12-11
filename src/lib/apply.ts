@@ -27,6 +27,8 @@ export interface EffectWrite {
   color?: RGBA
 }
 
+import { singleContour, trimOrder, trimStroke, type TrimStep } from './trim'
+
 export interface FrameWrite {
   translation?: Vector
   rotation?: number
@@ -56,6 +58,10 @@ export interface FrameWrite {
   gridRowGap?: number
   gridColumnGap?: number
   effects?: EffectWrite[]
+  pathTrimStart?: number
+  pathTrimEnd?: number
+  dashPattern?: number[]
+  strokesHidden?: boolean
 }
 
 const MIN_SIZE = 0.01
@@ -75,6 +81,35 @@ export function readRest(node: SceneNode, where: string): RestPose {
   }
 }
 
+export function pathTrimBlock(node: SceneNode, label: string): string | null {
+  if (node.type === 'BOOLEAN_OPERATION') return `${label} is a boolean operation and cannot take path trim.`
+  if (!('vectorNetwork' in node) || !('dashPattern' in node) || !('strokeAlign' in node) || !('setVectorNetworkAsync' in node)) {
+    return `${label} has no vector network and cannot take path trim.`
+  }
+  if (node.strokeAlign !== 'CENTER') {
+    return `${label} path trim requires a center stroke, and this stroke is ${node.strokeAlign}.`
+  }
+  if (!evenStroke(node)) return `${label} path trim requires an even stroke weight.`
+  if (hasVisibleFill(node)) return `${label} has a fill. Path trim cuts the path, which would drop the fill.`
+  const contour = singleContour(node.vectorNetwork)
+  if (typeof contour === 'string') return `${label} ${contour}`
+  return null
+}
+
+function evenStroke(node: SceneNode): boolean {
+  if (!('strokeWeight' in node) || node.strokeWeight === figma.mixed) return false
+  if (!('strokeTopWeight' in node)) return true
+  const weight = node.strokeTopWeight
+  return node.strokeRightWeight === weight && node.strokeBottomWeight === weight && node.strokeLeftWeight === weight
+}
+
+function hasVisibleFill(node: SceneNode & { vectorNetwork: VectorNetwork }): boolean {
+  if (!('fills' in node) || !node.fills) return false
+  if (node.fills === figma.mixed) return true
+  if (node.fills.some((paint) => paint.visible !== false)) return true
+  return node.vectorNetwork.regions?.some((region) => region.fills?.some((paint) => paint.visible !== false)) === true
+}
+
 export function scaleBlock(node: SceneNode, where: string): string | null {
   if (node.type === 'TEXT') return `${where} is text and cannot take scale.`
   if (node.type === 'GROUP' || node.type === 'TRANSFORM_GROUP') return `${where} is a group and cannot take scale.`
@@ -85,7 +120,7 @@ export function scaleBlock(node: SceneNode, where: string): string | null {
   return null
 }
 
-export function applyFrame(node: SceneNode, rest: RestPose | undefined, write: FrameWrite, where: string): void {
+export async function applyFrame(node: SceneNode, rest: RestPose | undefined, write: FrameWrite, where: string): Promise<void> {
   const scaling = write.scaleX !== undefined || write.scaleY !== undefined
   if (scaling) {
     const blocked = scaleBlock(node, where)
@@ -141,6 +176,7 @@ export function applyFrame(node: SceneNode, rest: RestPose | undefined, write: F
   writeStrokes(node, write, where)
   writeLayout(node, write, where)
   writeEffects(node, write.effects, where)
+  if (write.pathTrimStart !== undefined || write.pathTrimEnd !== undefined) await writeTrim(node, write, where)
 }
 
 // node.rotation pivots on the top-left. Motion pivots on transformOrigin, so x/y are solved
@@ -263,6 +299,150 @@ function writeStrokes(node: SceneNode, write: FrameWrite, where: string): void {
     if (!('strokeRightWeight' in node)) throw new Error(`${where} cannot take a right stroke weight.`)
     node.strokeRightWeight = clampMinZero(write.strokeRightWeight, `${where} right stroke weight`)
   }
+}
+
+// Captured on the clone after motion removal, before any frame resizes or cuts the network.
+// Later frames scale this copy. They do not measure the network left by the previous trim.
+interface TrimRest {
+  network: VectorNetwork
+  dash: number[]
+  x: number
+  y: number
+  width: number
+  height: number
+  order: TrimStep[]
+}
+
+const trimRests = new WeakMap<SceneNode, TrimRest>()
+// The first frame sees the clone after motion removal. Later frames may have hidden the
+// stroke, so visibility comes back from that first read, not from the previous frame.
+const trimStrokeShown = new WeakMap<SceneNode, readonly boolean[]>()
+
+export function captureTrimSource(node: SceneNode, where: string): void {
+  if (!('vectorNetwork' in node) || !('dashPattern' in node) || !('vectorPaths' in node) || !('x' in node) || !('width' in node)) {
+    throw new Error(`${where} has no vector network and cannot take path trim.`)
+  }
+  const path = node.vectorPaths[0]
+  if (!path) throw new Error(`${where} path order could not be read.`)
+  const network = cloneNetwork(node.vectorNetwork, where)
+  trimRests.set(node, {
+    network,
+    dash: [...node.dashPattern],
+    x: node.x,
+    y: node.y,
+    width: node.width,
+    height: node.height,
+    order: trimOrder(network, path.data, where),
+  })
+}
+
+async function writeTrim(node: SceneNode, write: FrameWrite, where: string): Promise<void> {
+  const source = trimRests.get(node)
+  if (!source || !('dashPattern' in node) || !('strokes' in node) || !('setVectorNetworkAsync' in node) || !('x' in node) || !('width' in node)) {
+    throw new Error(`${where} has no vector network and cannot take path trim.`)
+  }
+  const start = clampUnit(write.pathTrimStart ?? 0, `${where} path trim start`)
+  const end = clampUnit(write.pathTrimEnd ?? 1, `${where} path trim end`)
+  if (end < start) throw new Error(`${where} path trim ends at ${end} before it starts at ${start}.`)
+  const shown = restStrokeShown(node)
+  // setVectorNetworkAsync fits the node to the new vertices and moves its top-left.
+  // Put the untrimmed corner back first, or the next frame trims a box that already moved.
+  const resized = write.width !== undefined || write.height !== undefined || write.scaleX !== undefined || write.scaleY !== undefined
+  const placed = resized || write.translation !== undefined || write.rotation !== undefined
+  if (!placed) {
+    node.x = source.x
+    node.y = source.y
+  }
+  const network = scaleNetwork(
+    source.network,
+    resized ? axisScale(source.width, node.width) : 1,
+    resized ? axisScale(source.height, node.height) : 1,
+  )
+  if (start === 0 && end === 1) {
+    assignStrokeShown(node, shown, where)
+    await assignNetwork(node, network, where)
+    node.dashPattern = source.dash.slice()
+    write.dashPattern = source.dash.slice()
+    return
+  }
+  const trimmed = trimStroke(network, source.order, start, end, source.dash, where)
+  if (!trimmed) {
+    write.strokesHidden = true
+    assignStrokeShown(node, shown.map(() => false), where)
+    return
+  }
+  assignStrokeShown(node, shown, where)
+  await assignNetwork(node, trimmed, where)
+  node.dashPattern = []
+  write.dashPattern = []
+}
+
+function axisScale(rest: number, current: number): number {
+  if (!(rest > 0) || !Number.isFinite(current)) return 1
+  return current / rest
+}
+
+function scaleNetwork(network: VectorNetwork, sx: number, sy: number): VectorNetwork {
+  return {
+    vertices: network.vertices.map((vertex) => ({
+      x: vertex.x * sx,
+      y: vertex.y * sy,
+      ...(vertex.strokeCap ? { strokeCap: vertex.strokeCap } : {}),
+      ...(vertex.strokeJoin ? { strokeJoin: vertex.strokeJoin } : {}),
+      ...(vertex.cornerRadius !== undefined ? { cornerRadius: vertex.cornerRadius } : {}),
+      ...(vertex.handleMirroring ? { handleMirroring: vertex.handleMirroring } : {}),
+    })),
+    segments: network.segments.map((segment) => ({
+      start: segment.start,
+      end: segment.end,
+      ...(segment.tangentStart ? { tangentStart: { x: segment.tangentStart.x * sx, y: segment.tangentStart.y * sy } } : {}),
+      ...(segment.tangentEnd ? { tangentEnd: { x: segment.tangentEnd.x * sx, y: segment.tangentEnd.y * sy } } : {}),
+    })),
+    ...(network.regions
+      ? { regions: network.regions.map((region) => ({ ...region, loops: region.loops.map((loop) => [...loop]) })) }
+      : {}),
+  }
+}
+
+function cloneNetwork(network: VectorNetwork, where: string): VectorNetwork {
+  try {
+    const parsed: unknown = JSON.parse(JSON.stringify(network))
+    if (!parsed || typeof parsed !== 'object') throw new Error('empty')
+    return parsed as VectorNetwork
+  } catch (error) {
+    const text = error instanceof Error ? error.message : String(error)
+    throw new Error(`${where} path could not be read. ${text}`)
+  }
+}
+
+async function assignNetwork(node: SceneNode & { setVectorNetworkAsync(network: VectorNetwork): Promise<void> }, network: VectorNetwork, where: string): Promise<void> {
+  try {
+    await node.setVectorNetworkAsync(network)
+  } catch (error) {
+    const text = error instanceof Error ? error.message : String(error)
+    throw new Error(`${where} could not trim its path: ${text}`)
+  }
+}
+
+function restStrokeShown(node: SceneNode & { strokes: readonly Paint[] }): readonly boolean[] {
+  const saved = trimStrokeShown.get(node)
+  if (saved) return saved
+  const shown = node.strokes.map((paint) => paint.visible !== false)
+  trimStrokeShown.set(node, shown)
+  return shown
+}
+
+function assignStrokeShown(node: SceneNode & { strokes: readonly Paint[] }, shown: readonly boolean[], where: string): void {
+  const paints = node.strokes
+  if (paints.length !== shown.length) throw new Error(`${where} stroke list changed during export.`)
+  let changed = false
+  const next = paints.map((paint, index) => {
+    const visible = shown[index] === true
+    if ((paint.visible !== false) === visible) return paint
+    changed = true
+    return { ...paint, visible }
+  })
+  if (changed) node.strokes = next
 }
 
 function writeLayout(node: SceneNode, write: FrameWrite, where: string): void {
