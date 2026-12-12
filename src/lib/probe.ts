@@ -2,6 +2,10 @@ const RESERVED = new Set(['fills', 'strokes', 'effects'])
 
 export function stripMotion(root: SceneNode): string[] {
   const errors: string[] = []
+  // Instance sublayers reject animation edits. Detach those instances on the clone first.
+  // An instance whose sublayers only have component-property tracks stays an instance.
+  detachSublayerMotion(root, errors)
+  if (errors.length > 0) return errors
   eachNode(root, (node) => {
     for (const style of [...node.animationStyles]) {
       try {
@@ -15,6 +19,71 @@ export function stripMotion(root: SceneNode): string[] {
     removeManual(node, errors)
   })
   return errors
+}
+
+function detachSublayerMotion(root: SceneNode, errors: string[]): void {
+  const targets: { depth: number; node: InstanceNode }[] = []
+  collectDetachTargets(root, 0, targets)
+  targets.sort((a, b) => b.depth - a.depth)
+  for (const target of targets) {
+    if (target.node.removed) continue
+    try {
+      target.node.detachInstance()
+    } catch (error) {
+      errors.push(`${layerName(target.node)}: ${errorMessage(error)}`)
+    }
+  }
+}
+
+function collectDetachTargets(
+  node: SceneNode,
+  depth: number,
+  into: { depth: number; node: InstanceNode }[],
+): boolean {
+  let childNeeds = false
+  for (const child of childrenOf(node)) {
+    if (collectDetachTargets(child, depth + 1, into)) childNeeds = true
+  }
+  if (node.type === 'INSTANCE' && childNeeds) into.push({ depth, node })
+  return childNeeds || nodeNeedsDirectMotionEdit(node)
+}
+
+function nodeNeedsDirectMotionEdit(node: SceneNode): boolean {
+  if (node.animationStyles.length > 0) return true
+  return hasDirectAnimation(node.animations)
+}
+
+function hasDirectAnimation(animations: Animations): boolean {
+  for (const key of Object.keys(animations)) {
+    if (key === 'fills' || key === 'strokes') {
+      const paints = animations[key]
+      if (!paints) continue
+      for (const paint of Object.values(paints)) {
+        if (paint && isAnimationBinding(paint) && paint.tracks.length > 0) return true
+      }
+      continue
+    }
+    if (key === 'effects') {
+      const effects = animations.effects
+      if (!effects) continue
+      for (const effect of Object.values(effects)) {
+        if (!effect) continue
+        for (const field of Object.keys(effect)) {
+          if (field === 'properties') continue
+          const binding = effect[field as EffectKeyframeFieldName]
+          if (binding && binding.tracks.length > 0) return true
+        }
+      }
+      continue
+    }
+    const binding = animations[key as KeyframePropertyFieldName]
+    if (binding && binding.tracks.length > 0) return true
+  }
+  return false
+}
+
+function isAnimationBinding(value: object): value is KeyframeBinding {
+  return 'tracks' in value && 'timelineDuration' in value
 }
 
 function removeManual(node: SceneNode, errors: string[]): void {

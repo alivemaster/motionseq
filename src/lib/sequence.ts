@@ -1,12 +1,17 @@
 import {
   applyFrame,
   captureTrimSource,
+  componentPropertyBlock,
   imageFillWindow,
+  owningInstance,
   pathTrimBlock,
   perspectiveBlock,
+  readComponentValue,
   readRest,
   scaleBlock,
   transform3dBlock,
+  writeComponentProperty,
+  type ComponentPropertyWrite,
   type EffectWrite,
   type FrameWrite,
   type RestPose,
@@ -92,6 +97,7 @@ interface Channels {
   fills: PaintChannel[]
   strokes: PaintChannel[]
   effects: EffectChannel[]
+  componentProperties: ComponentPropChannel[]
 }
 
 type FloatChannel = Exclude<
@@ -99,6 +105,7 @@ type FloatChannel = Exclude<
   | 'fills'
   | 'strokes'
   | 'effects'
+  | 'componentProperties'
   | 'translationX'
   | 'translationY'
   | 'translationXY'
@@ -154,6 +161,16 @@ interface PaintChannel {
   binding: KeyframeBinding
 }
 
+interface ComponentPropChannel {
+  propertyId: string
+  binding: KeyframeBinding
+}
+
+interface PropertyTarget {
+  id: string
+  instance: InstanceNode
+}
+
 interface Plan {
   indexPath: string
   label: string
@@ -196,6 +213,7 @@ interface PreparedNode {
   label: string
   channels: Channels
   rest?: RestPose
+  propertyTargets: PropertyTarget[]
 }
 
 let activeClone: FrameNode | null = null
@@ -515,8 +533,21 @@ async function applyAt(item: PreparedNode, time: number): Promise<FrameWrite> {
       `${label} SCENE_3D_PERSPECTIVE`,
     )
   }
+  const properties = sampleComponentProperties(item, time)
+  if (properties.length > 0) write.componentProperties = properties
   await applyFrame(item.node, item.rest, write, label)
   return write
+}
+
+function sampleComponentProperties(item: PreparedNode, time: number): ComponentPropertyWrite[] {
+  return item.channels.componentProperties.map((property, index) => {
+    const where = `${item.label} component property ${property.propertyId}`
+    const value = readComponentValue(sampleBinding(property.binding, time, where), where)
+    const target = item.propertyTargets[index]
+    if (!target || target.id !== property.propertyId) throw new Error(`${where} is not on an instance.`)
+    writeComponentProperty(target.instance, property.propertyId, value, where)
+    return { id: property.propertyId, value }
+  })
 }
 
 function sampleEffect(effect: EffectChannel, time: number, label: string): EffectWrite {
@@ -610,12 +641,17 @@ function pair(clone: FrameNode, plans: Plan[]): PreparedNode[] {
       label: plan.label,
       channels: plan.channels,
       rest: needsRest ? readRest(node, plan.label) : undefined,
+      propertyTargets: plan.channels.componentProperties.map((property) => {
+        const instance = owningInstance(node, property.propertyId)
+        if (!instance) throw new Error(`${plan.label} component property ${property.propertyId} is not on an instance.`)
+        return { id: property.propertyId, instance }
+      }),
     }
   })
 }
 
 function readChannels(node: SceneNode, animations: Animations, label: string, scan: Scan): Channels | null {
-  const channels: Channels = { fills: [], strokes: [], effects: [] }
+  const channels: Channels = { fills: [], strokes: [], effects: [], componentProperties: [] }
   let supported = false
   for (const key of Object.keys(animations)) {
     if (RESERVED.has(key)) continue
@@ -726,9 +762,14 @@ function readChannels(node: SceneNode, animations: Animations, label: string, sc
       }
     }
   }
-  supported = collectPaints(animations.fills, 'fills', channels.fills, label, scan) || supported
-  supported = collectPaints(animations.strokes, 'strokes', channels.strokes, label, scan) || supported
-  supported = collectEffects(node, animations.effects, channels.effects, label, scan) || supported
+  supported =
+    collectPaints(node, animations.fills, 'fills', channels.fills, channels.componentProperties, label, scan) ||
+    supported
+  supported =
+    collectPaints(node, animations.strokes, 'strokes', channels.strokes, channels.componentProperties, label, scan) ||
+    supported
+  supported =
+    collectEffects(node, animations.effects, channels.effects, channels.componentProperties, label, scan) || supported
   const scaleIssue = scaleIssueFor(node, channels, label)
   if (scaleIssue) {
     if (!scan.issue) scan.issue = scaleIssue
@@ -794,9 +835,11 @@ function scaleIssueFor(node: SceneNode, channels: Channels, label: string): stri
 }
 
 function collectPaints(
+  node: SceneNode,
   paints: Animations['fills'],
   collection: 'fills' | 'strokes',
   into: PaintChannel[],
+  propertiesInto: ComponentPropChannel[],
   label: string,
   scan: Scan,
 ): boolean {
@@ -808,10 +851,9 @@ function collectPaints(
       const properties = paint.properties
       if (!properties) continue
       for (const propertyId of Object.keys(properties)) {
-        const binding = properties[propertyId]
-        if (!binding || binding.tracks.length === 0) continue
-        scan.sawManual = true
-        scan.notes.push(`Skipped ${collection}[${index}] component property ${propertyId} on ${label}.`)
+        if (takeComponentProperty(node, properties[propertyId], propertyId, propertiesInto, label, scan)) {
+          supported = true
+        }
       }
       continue
     }
@@ -831,10 +873,32 @@ function collectPaints(
 
 const SHADOW_FIELDS = new Set<EffectKeyframeFieldName>(['OFFSET_X', 'OFFSET_Y', 'RADIUS', 'SPREAD', 'COLOR'])
 
+function takeComponentProperty(
+  node: SceneNode,
+  binding: KeyframeBinding | undefined,
+  propertyId: string,
+  into: ComponentPropChannel[],
+  label: string,
+  scan: Scan,
+): boolean {
+  if (!binding || binding.tracks.length === 0) return false
+  scan.sawManual = true
+  const where = `${label} component property ${propertyId}`
+  const issue = componentPropertyBlock(node, propertyId, binding, where)
+  if (issue) {
+    if (!scan.issue) scan.issue = issue
+    return false
+  }
+  assertTracks(binding, where)
+  into.push({ propertyId, binding })
+  return true
+}
+
 function collectEffects(
   node: SceneNode,
   effects: Animations['effects'],
   into: EffectChannel[],
+  propertiesInto: ComponentPropChannel[],
   label: string,
   scan: Scan,
 ): boolean {
@@ -850,10 +914,9 @@ function collectEffects(
         const properties = effect.properties
         if (!properties) continue
         for (const propertyId of Object.keys(properties)) {
-          const binding = properties[propertyId]
-          if (!binding || binding.tracks.length === 0) continue
-          scan.sawManual = true
-          scan.notes.push(`Skipped effects[${index}] component property ${propertyId} on ${label}.`)
+          if (takeComponentProperty(node, properties[propertyId], propertyId, propertiesInto, label, scan)) {
+            supported = true
+          }
         }
         continue
       }
@@ -1019,7 +1082,7 @@ function inspect(target: Target): Inspection {
     return empty
   }
   if (scan.plans.length === 0) {
-    empty.report.issue = `Frame "${name}" has no position, rotation, size, scale, opacity, color, corner, stroke, spacing, shadow, blur, path trim, or 3D tracks.`
+    empty.report.issue = `Frame "${name}" has no position, rotation, size, scale, opacity, color, corner, stroke, spacing, shadow, blur, path trim, 3D, or component property tracks.`
   }
   return empty
 }
@@ -1194,6 +1257,14 @@ interface DebugPose {
   dashPattern?: number[]
   transform3d?: DebugTransform3d
   scene3d?: DebugScene3d | null
+  componentProperties?: DebugComponentProperty[]
+}
+
+interface DebugComponentProperty {
+  id: string
+  value: string | boolean
+  type?: ComponentPropertyType
+  instance: boolean
 }
 
 interface DebugTransform3d {
@@ -1245,11 +1316,16 @@ interface DebugBoard {
 
 interface DebugMotionNode {
   label: string
+  id: string
   origin: {
     x: { unit: 'PERCENT' | 'PIXELS'; value: number }
     y: { unit: 'PERCENT' | 'PIXELS'; value: number }
   }
   aspect?: { x: number; y: number }
+  overrides?: { id: string; fields: string[] }[]
+  timelineOffset?: number | null
+  timelineOffsetError?: string
+  timelines?: { id: string; duration: number }[]
   styles?: DebugStyle[]
   fields?: DebugMotionField[]
 }
@@ -1317,13 +1393,26 @@ const DEBUG_HEADER = `// MotionSeq debug log.
 //     Timeline duration in seconds.
 // boards[].nodes
 //     Layers with a node.animations binding that has at least one track, or an applied animation style.
-//     Layers with neither are omitted. The layer path matches frames[].nodes[].label.
+//     Also every instance, component, and component set in the frame, and the frame itself, even with no tracks.
+//     The layer path matches frames[].nodes[].label.
+// boards[].nodes[].id
+//     Figma node id. An instance's overrides[].id uses these ids.
 // boards[].nodes[].origin
 //     The layer's transformOrigin. Rotation, scale, and size all pivot on it.
 //     unit PERCENT is of the box before that frame's scale (50 is the center). PIXELS is from the top-left.
 //     When the layer has no origin field, this is the default: 50 percent on both axes.
 // boards[].nodes[].aspect
 //     Locked targetAspectRatio as {x, y}. Omitted when proportions are not locked.
+// boards[].nodes[].overrides
+//     Direct overrides on an instance. id is the overridden node. fields are the overridden property names.
+//     Present on every instance. An empty array means the instance has no direct overrides.
+// boards[].nodes[].timelineOffset
+//     That node's own timelineOffset when the property can be read, otherwise null.
+//     Present on instances, components, component sets, and the top-level frame.
+// boards[].nodes[].timelineOffsetError
+//     The error text when reading timelineOffset throws. Omitted when the read returns a number or nothing.
+// boards[].nodes[].timelines
+//     Timelines reported by that node. Present on the same hosts as timelineOffset.
 // boards[].nodes[].styles
 //     Animation styles applied to the layer. They are not expanded into tracks and are not written into frames.
 //     type, name, styleId, and id. duration, timelineOffset, description, and props are included when the style has them.
@@ -1414,6 +1503,10 @@ const DEBUG_HEADER = `// MotionSeq debug log.
 //     perspective: sampled scene perspective in pixels, before the nonnegative check.
 //         Written to scene3d.perspective on a frame, component, or instance. preserve3d and visible stay as they were.
 //         A value below 0 stops the frame. 0 is written as 0. A node with no scene3d stops the frame.
+//     componentProperties: sampled component properties. id is the property id, including its # suffix, used as-is.
+//         value is the string or boolean passed to setProperties. TEXT, BOOLEAN, and VARIANT are written when the
+//         sample matches that type. INSTANCE_SWAP is written when the sample is a string. A color, a vector, SLOT,
+//         or any other value stops the board. The id is not a paint or effect index.
 // nodes[].pose
 //     Properties read back from the temporary copy after the write and after exportAsync.
 //     These are the static values the PNG used, before the UI encodes a JPG.
@@ -1437,7 +1530,10 @@ const DEBUG_HEADER = `// MotionSeq debug log.
 //     transform3d: read back when this frame wrote a 3D transform. type is NONE, FIXED_ORDER, or FREEFORM.
 //         FIXED_ORDER includes translateZ, rotateX, rotateY, and rotateZ, plus backfaceVisible and visible when set.
 //     scene3d: read back when this frame wrote perspective. perspective, preserve3d, and visible when set.
-//         null when the node has no scene after the write.`
+//         null when the node has no scene after the write.
+//     componentProperties: read back from the instance that received setProperties, after exportAsync.
+//         id, type, and value are that instance's componentProperties entry. instance is true when the node
+//         is still an instance. Omitted when this frame did not write a component property.`
 
 function debugText(log: DebugLog): string {
   return `${DEBUG_HEADER}\n${JSON.stringify({ boards: log.boards, frames: log.frames }, null, 2)}\n`
@@ -1449,7 +1545,15 @@ function readBoardMotion(frame: FrameNode, name: string): DebugBoard {
   const nodes: DebugMotionNode[] = []
   walk(frame, (node, _indexPath, label) => {
     const entry = readMotionNode(node, label)
-    if (entry) nodes.push(entry)
+    if (entry) {
+      if (node === frame || isMotionHost(node)) attachHost(entry, node)
+      nodes.push(entry)
+      return
+    }
+    if (node !== frame && !isMotionHost(node)) return
+    const host: DebugMotionNode = { label, id: node.id, origin: readDebugOrigin(node) }
+    attachHost(host, node)
+    nodes.push(host)
   })
   return { board: name, timelineId: timeline.id, duration: timeline.duration, nodes }
 }
@@ -1461,10 +1565,35 @@ function readMotionNode(node: SceneNode, label: string): DebugMotionNode | null 
   const aspect = readDebugAspect(node)
   return {
     label,
+    id: node.id,
     origin: readDebugOrigin(node),
     ...(aspect ? { aspect } : {}),
     ...(styles.length > 0 ? { styles } : {}),
     ...(fields.length > 0 ? { fields } : {}),
+  }
+}
+
+function isMotionHost(node: SceneNode): node is InstanceNode | ComponentNode | ComponentSetNode {
+  return node.type === 'INSTANCE' || node.type === 'COMPONENT' || node.type === 'COMPONENT_SET'
+}
+
+function attachHost(entry: DebugMotionNode, node: SceneNode): void {
+  const clock = readTimelineOffset(node)
+  entry.timelineOffset = clock.value
+  if (clock.error) entry.timelineOffsetError = clock.error
+  entry.timelines = node.timelines.map((timeline) => ({ id: timeline.id, duration: timeline.duration }))
+  if (node.type === 'INSTANCE') {
+    entry.overrides = node.overrides.map((item) => ({ id: item.id, fields: [...item.overriddenFields] }))
+  }
+}
+
+function readTimelineOffset(node: SceneNode): { value: number | null; error?: string } {
+  try {
+    const value = (node as SceneNode & { timelineOffset?: unknown }).timelineOffset
+    if (typeof value === 'number' && Number.isFinite(value)) return { value }
+    return { value: null }
+  } catch (error) {
+    return { value: null, error: error instanceof Error ? error.message : String(error) }
   }
 }
 
@@ -1687,16 +1816,20 @@ function copyKeyframeValue(value: KeyframeValue): DebugKeyframeValue {
 }
 
 function debugNode(item: PreparedNode, write: FrameWrite): DebugNode {
-  const pose = readPose(item.node)
-  if (
-    write.pathTrimStart !== undefined ||
-    write.pathTrimEnd !== undefined ||
-    write.dashPattern !== undefined ||
-    write.strokesHidden
-  ) {
-    if ('dashPattern' in item.node) pose.dashPattern = [...item.node.dashPattern]
+  const pose: DebugPose = item.node.removed ? { parentLayout: null } : readPose(item.node)
+  const componentProperties = readComponentPose(item.propertyTargets, write.componentProperties)
+  if (componentProperties) pose.componentProperties = componentProperties
+  if (!item.node.removed) {
+    if (
+      write.pathTrimStart !== undefined ||
+      write.pathTrimEnd !== undefined ||
+      write.dashPattern !== undefined ||
+      write.strokesHidden
+    ) {
+      if ('dashPattern' in item.node) pose.dashPattern = [...item.node.dashPattern]
+    }
+    readWritten3d(item.node, write, pose)
   }
-  readWritten3d(item.node, write, pose)
   const node: DebugNode = {
     label: item.label,
     write: copyWrite(write),
@@ -1767,12 +1900,36 @@ function copyWrite(write: FrameWrite): FrameWrite {
     ...(write.effects ? { effects: write.effects.map(copyEffect) } : {}),
     ...(write.dashPattern !== undefined ? { dashPattern: write.dashPattern.slice() } : {}),
     ...(write.strokesHidden ? { strokesHidden: true } : {}),
+    ...(write.componentProperties
+      ? {
+          componentProperties: write.componentProperties.map((property) => ({
+            id: property.id,
+            value: property.value,
+          })),
+        }
+      : {}),
   }
   for (const key of WRITE_NUMBERS) {
     const value = write[key]
     if (value !== undefined) copy[key] = value
   }
   return copy
+}
+
+function readComponentPose(
+  targets: PropertyTarget[],
+  sampled: ComponentPropertyWrite[] | undefined,
+): DebugComponentProperty[] | undefined {
+  if (!sampled || sampled.length === 0) return undefined
+  return sampled.map((property, index) => {
+    const instance = targets[index]?.instance
+    if (!instance || instance.removed) {
+      return { id: property.id, value: property.value, instance: false }
+    }
+    const current = instance.componentProperties[property.id]
+    if (!current) return { id: property.id, value: property.value, instance: true }
+    return { id: property.id, type: current.type, value: current.value, instance: true }
+  })
 }
 
 function copyEffect(effect: EffectWrite): EffectWrite {

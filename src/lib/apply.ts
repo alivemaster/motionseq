@@ -68,6 +68,12 @@ export interface FrameWrite {
   rotateY?: number
   rotateZ?: number
   perspective?: number
+  componentProperties?: ComponentPropertyWrite[]
+}
+
+export interface ComponentPropertyWrite {
+  id: string
+  value: string | boolean
 }
 
 const MIN_SIZE = 0.01
@@ -125,6 +131,88 @@ export function transform3dBlock(node: SceneNode, label: string): string | null 
 export function perspectiveBlock(node: SceneNode, label: string): string | null {
   if (!('scene3d' in node)) return `${label} has no scene3d and cannot take perspective.`
   return null
+}
+
+export function owningInstance(node: SceneNode, propertyId: string): InstanceNode | null {
+  let current: BaseNode | null = node
+  while (current && current.type !== 'PAGE' && current.type !== 'DOCUMENT') {
+    if (current.type === 'INSTANCE' && Object.keys(current.componentProperties).includes(propertyId)) return current
+    current = current.parent
+  }
+  return null
+}
+
+export function componentPropertyBlock(
+  node: SceneNode,
+  propertyId: string,
+  binding: KeyframeBinding,
+  where: string,
+): string | null {
+  const kind = propertyKind(binding, where)
+  if ('error' in kind) return kind.error
+  const instance = owningInstance(node, propertyId)
+  const property = instance?.componentProperties[propertyId]
+  if (!instance || !property) return `${where} is not on an instance.`
+  return propertyMismatch(property.type, kind.kind, where)
+}
+
+export function readComponentValue(value: KeyframeValue, where: string): string | boolean {
+  if (value.type === 'BOOL' || value.type === 'TEXT_DATA') return value.value
+  throw new Error(rejectedComponentValue(value, where))
+}
+
+export function writeComponentProperty(instance: InstanceNode, id: string, value: string | boolean, where: string): void {
+  if (instance.removed) throw new Error(`${where} is not on an instance.`)
+  const property = instance.componentProperties[id]
+  if (!property) throw new Error(`${where} is not on an instance.`)
+  const mismatch = propertyMismatch(property.type, typeof value === 'boolean' ? 'boolean' : 'string', where)
+  if (mismatch) throw new Error(mismatch)
+  try {
+    instance.setProperties({ [id]: value })
+  } catch (error) {
+    const text = error instanceof Error ? error.message : String(error)
+    throw new Error(`${where} could not be set: ${text}`)
+  }
+}
+
+function propertyKind(
+  binding: KeyframeBinding,
+  where: string,
+): { kind: 'boolean' | 'string' } | { error: string } {
+  let kind: 'boolean' | 'string' | null = null
+  for (const track of binding.tracks) {
+    for (const frame of track.keyframes) {
+      if (frame.value.type === 'BOOL') {
+        if (kind === 'string') return { error: `${where} mixes boolean and string values.` }
+        kind = 'boolean'
+        continue
+      }
+      if (frame.value.type === 'TEXT_DATA') {
+        if (kind === 'boolean') return { error: `${where} mixes boolean and string values.` }
+        kind = 'string'
+        continue
+      }
+      return { error: rejectedComponentValue(frame.value, where) }
+    }
+  }
+  if (!kind) return { error: `${where} has no keyframes.` }
+  return { kind }
+}
+
+function propertyMismatch(type: ComponentPropertyType, kind: 'boolean' | 'string', where: string): string | null {
+  if (type === 'BOOLEAN' && kind === 'boolean') return null
+  if ((type === 'TEXT' || type === 'VARIANT' || type === 'INSTANCE_SWAP') && kind === 'string') return null
+  if (type === 'SLOT') return `${where} is SLOT. setProperties does not accept it.`
+  const sample = kind === 'boolean' ? 'a boolean' : 'a string'
+  return `${where} is ${type} and the sample is ${sample}.`
+}
+
+function rejectedComponentValue(value: KeyframeValue, where: string): string {
+  if (value.type === 'COLOR' || value.type === 'COLOR_POINT') {
+    return `${where} is a color. setProperties does not accept a color.`
+  }
+  if (value.type === 'VECTOR') return `${where} is a vector. setProperties does not accept a vector.`
+  return `${where} is ${value.type}. setProperties does not accept it.`
 }
 
 export function scaleBlock(node: SceneNode, where: string): string | null {
