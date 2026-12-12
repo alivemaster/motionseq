@@ -2,7 +2,7 @@
   "name": "motionseq",
   "version": "0.1.0",
   "private": true,
-  "description": "Figma plugin: export Motion timelines as PNG sequences",
+  "description": "Figma plugin: export Motion timelines as PNG/JPG sequences",
   "scripts": {
     "build": "bun run scripts/build.ts",
     "watch": "bun run scripts/build.ts --watch",
