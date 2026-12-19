@@ -30,7 +30,7 @@ let begun = false
 let runToken = 0
 let live = 0
 let exportableCount = 0
-let counted = { frames: 0, images: 0 }
+let imageCount = 0
 let session: ZipSession | null = null
 let chain: Promise<void> = Promise.resolve()
 
@@ -172,7 +172,7 @@ function update(): void {
   const frames = summary?.frames ?? []
   const parsed = requestFromForm(readForm())
   if ('error' in parsed) {
-    counted = { frames: 0, images: 0 }
+    imageCount = 0
     exportableCount = 0
     showCount()
     setText(controls.message, parsed.error, true)
@@ -180,7 +180,7 @@ function update(): void {
   }
 
   if (!summary) {
-    counted = { frames: 0, images: 0 }
+    imageCount = 0
     exportableCount = 0
     showCount()
     setText(controls.message, '', false)
@@ -201,16 +201,10 @@ function update(): void {
     exportable.push({ frame, rows })
   }
   exportableCount = exportable.length
-  counted = { frames: 0, images: 0 }
+  imageCount = 0
   for (const board of exportable) {
     const duration = board.frame.duration ?? 0
-    let longest = 0
-    for (const item of board.rows) {
-      const count = frameCount(duration, item.fps)
-      counted.images += count
-      if (count > longest) longest = count
-    }
-    counted.frames += longest
+    for (const item of board.rows) imageCount += frameCount(duration, item.fps)
   }
   showCount()
 
@@ -605,7 +599,7 @@ function enqueue(ticket: number, work: () => Promise<void> | void): void {
 }
 
 function showCount(): void {
-  controls.status.textContent = `${counted.frames} frames, ${counted.images} images`
+  controls.status.textContent = `${imageCount} images`
 }
 
 function pendingExportStatus(): string {
