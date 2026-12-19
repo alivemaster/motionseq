@@ -11,7 +11,7 @@ export const DEFAULT_ITEM: ExportItem = {
   suffix: '',
   connector: '-',
   start: 0,
-  digits: 4,
+  digits: 0,
   ignoreBackground: false,
 }
 
