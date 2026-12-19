@@ -16,6 +16,7 @@ export interface RestPose {
   height: number
   aspect: Vector | null
   origin: ScaleOrigin
+  visible: boolean
 }
 
 export interface EffectWrite {
@@ -90,6 +91,7 @@ export function readRest(node: SceneNode, where: string): RestPose {
     height: node.height,
     aspect: readAspect(node),
     origin: readOrigin(node),
+    visible: node.visible,
   }
 }
 
@@ -236,18 +238,25 @@ export async function applyFrame(node: SceneNode, rest: RestPose | undefined, wr
     const layout = resolveSize(rest, write) ?? { width: rest.width, height: rest.height }
     const sx = write.scaleX ?? 1
     const sy = write.scaleY ?? 1
-    if (!(sx > 0) || !(sy > 0)) {
-      throw new Error(`${where} has scale ${sx}, ${sy}. Scale must be greater than 0.`)
+    if (sx < 0 || sy < 0) {
+      throw new Error(`${where} has scale ${sx}, ${sy}. Negative scale is a flip, and resize cannot write it.`)
     }
-    const width = finiteSize(layout.width * sx, `${where} width`)
-    const height = finiteSize(layout.height * sy, `${where} height`)
+    const width = layout.width * sx
+    const height = layout.height * sy
     write.width = width
     write.height = height
-    node.resize(width, height)
-    const placed = placeAroundOrigin(rest, write.translation ?? { x: 0, y: 0 }, write.rotation ?? 0, layout, sx, sy, where)
-    node.rotation = placed.rotation
-    node.x = placed.x
-    node.y = placed.y
+    // Figma resize cannot go below 0.01. A 100% to 0% scale lands on a tiny positive
+    // size, and a stroke would still draw if the box were clamped to 0.01.
+    if (!(width >= MIN_SIZE) || !(height >= MIN_SIZE)) {
+      node.visible = false
+    } else {
+      node.visible = rest.visible
+      node.resize(width, height)
+      const placed = placeAroundOrigin(rest, write.translation ?? { x: 0, y: 0 }, write.rotation ?? 0, layout, sx, sy, where)
+      node.rotation = placed.rotation
+      node.x = placed.x
+      node.y = placed.y
+    }
   }
   const size = !scaling && rest ? resolveSize(rest, write) : undefined
   const places = !scaling && (write.translation !== undefined || write.rotation !== undefined || size !== undefined)

@@ -1575,7 +1575,7 @@ const DEBUG_HEADER = `// MotionSeq debug log.
 //         Width and height are resolved first, including a locked aspect ratio, then each side is multiplied.
 //         The product is what resize receives. The anchor stays on rest.origin; it is not hardcoded to the center.
 //         Stroke weight is not multiplied. A FILL or FIT image is frozen to its rest crop, then stretched.
-//         Values <= 0 stop the frame.
+//         A negative value stops the frame. A product below 0.01 hides the layer for that frame.
 //     width, height: sampled size, unless scaleX or scaleY is present. Then both are the sizes passed to resize.
 //         If only one side is sampled and aspect is set, the other side follows the ratio before that multiply.
 //     opacity: 0-1.
