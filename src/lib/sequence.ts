@@ -650,6 +650,110 @@ function pair(clone: FrameNode, plans: Plan[]): PreparedNode[] {
   })
 }
 
+// Style-generated keyframes are timed from 0 inside the style. timelineOffset places
+// that style on the timeline. Manual keyframes already use timeline time.
+function placed(node: SceneNode, binding: KeyframeBinding, field: string): KeyframeBinding {
+  const start = styleOffset(node, field)
+  if (start === 0) return binding
+  const manualIds = manualKeyframeIds(node, field)
+  let shifted = false
+  const tracks = binding.tracks.map((track) => {
+    if (track.keyframes.some((keyframe) => manualIds.has(keyframe.id))) return track
+    shifted = true
+    return {
+      id: track.id,
+      keyframeOperation: track.keyframeOperation,
+      keyframes: track.keyframes.map((keyframe) => ({
+        id: keyframe.id,
+        timelinePosition: keyframe.timelinePosition + start,
+        value: keyframe.value,
+        easing: keyframe.easing,
+      })),
+    }
+  })
+  if (!shifted) return binding
+  return { baseValue: binding.baseValue, timelineDuration: binding.timelineDuration, tracks }
+}
+
+function styleOffset(node: SceneNode, field: string): number {
+  const styles = motionList<AppliedAnimationStyle>(node.animationStyles)
+  if (styles.length === 0) return 0
+  const matched = styles.filter((style) => styleDrives(style, field))
+  if (matched.length === 1) return offsetOf(matched[0])
+  if (styles.length === 1) return offsetOf(styles[0])
+  const first = offsetOf(styles[0])
+  if (styles.every((style) => offsetOf(style) === first)) return first
+  return 0
+}
+
+function offsetOf(style: AppliedAnimationStyle | undefined): number {
+  const value = style?.timelineOffset
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0
+}
+
+function styleDrives(style: AppliedAnimationStyle, field: string): boolean {
+  const hint = styleHint(style)
+  if (hint === 'opacity') return field === 'OPACITY'
+  if (hint === 'scale') return field === 'SCALE_X' || field === 'SCALE_Y' || field === 'SCALE_XY'
+  if (hint === 'rotation') return field === 'ROTATION'
+  if (hint === 'move') return field === 'TRANSLATION_X' || field === 'TRANSLATION_Y' || field === 'TRANSLATION_XY'
+  if (hint === 'size') return field === 'WIDTH' || field === 'HEIGHT'
+  if (hint === 'blur') return field.endsWith('.RADIUS') || field.endsWith('.START_RADIUS')
+  return false
+}
+
+function styleHint(style: AppliedAnimationStyle): 'opacity' | 'scale' | 'rotation' | 'move' | 'size' | 'blur' | null {
+  const propType = style.type === 'FIGMA' && typeof style.props?.type === 'string' ? style.props.type : ''
+  const text = `${style.name} ${style.styleId} ${propType}`.toLowerCase()
+  if (text.includes('opacity') || text.includes('fade')) return 'opacity'
+  if (text.includes('scale')) return 'scale'
+  if (text.includes('rotation') || text.includes('rotate') || text.includes('spin')) return 'rotation'
+  if (text.includes('blur')) return 'blur'
+  if (text.includes('size')) return 'size'
+  if (text.includes('position') || text.includes('move') || text.includes('slide') || text.includes('translat')) {
+    return 'move'
+  }
+  return null
+}
+
+function manualKeyframeIds(node: SceneNode, field: string): Set<string> {
+  const ids = new Set<string>()
+  const binding = manualBinding(node, field)
+  if (!binding) return ids
+  for (const keyframe of binding.keyframes) ids.add(keyframe.id)
+  return ids
+}
+
+function manualBinding(node: SceneNode, field: string): ManualKeyframeBinding | null {
+  const manual = motionMap<ManualKeyframeTracks>(node.manualKeyframeTracks)
+  if (!manual) return null
+  const property = manual[field as KeyframePropertyFieldName]
+  if (isManualBinding(property)) return property
+  const paintMatch = /^(fills|strokes)\[(\d+)\]$/.exec(field)
+  if (paintMatch) {
+    const collection = paintMatch[1] as 'fills' | 'strokes'
+    const paint = manual[collection]?.[Number(paintMatch[2])]
+    return isManualBinding(paint) ? paint : null
+  }
+  const propertyMatch = /^(fills|strokes)\[(\d+)\]\.properties\.(.+)$/.exec(field)
+  if (propertyMatch) {
+    const collection = propertyMatch[1] as 'fills' | 'strokes'
+    const paint = manual[collection]?.[Number(propertyMatch[2])]
+    const properties = paint && 'properties' in paint ? paint.properties : undefined
+    const binding = properties?.[propertyMatch[3] ?? '']
+    return isManualBinding(binding) ? binding : null
+  }
+  const effectMatch = /^effects\[(\d+)\]\.([A-Z0-9_]+)$/.exec(field)
+  if (effectMatch) {
+    const effect = manual.effects?.[Number(effectMatch[1])]?.[effectMatch[2] as EffectKeyframeFieldName]
+    return isManualBinding(effect) ? effect : null
+  }
+  const effectProperty = /^effects\[(\d+)\]\.properties\.(.+)$/.exec(field)
+  if (!effectProperty) return null
+  const binding = manual.effects?.[Number(effectProperty[1])]?.properties?.[effectProperty[2] ?? '']
+  return isManualBinding(binding) ? binding : null
+}
+
 function readChannels(node: SceneNode, animations: Animations, label: string, scan: Scan): Channels | null {
   const channels: Channels = { fills: [], strokes: [], effects: [], componentProperties: [] }
   let supported = false
@@ -667,94 +771,94 @@ function readChannels(node: SceneNode, animations: Animations, label: string, sc
     switch (field) {
       case 'TRANSLATION_X':
         assertTracks(binding, where)
-        channels.translationX = binding
+        channels.translationX = placed(node, binding, field)
         supported = true
         break
       case 'TRANSLATION_Y':
         assertTracks(binding, where)
-        channels.translationY = binding
+        channels.translationY = placed(node, binding, field)
         supported = true
         break
       case 'TRANSLATION_XY':
         assertTracks(binding, where)
-        channels.translationXY = binding
+        channels.translationXY = placed(node, binding, field)
         supported = true
         break
       case 'ROTATION':
         assertTracks(binding, where)
-        channels.rotation = binding
+        channels.rotation = placed(node, binding, field)
         supported = true
         break
       case 'WIDTH':
         assertTracks(binding, where)
-        channels.width = binding
+        channels.width = placed(node, binding, field)
         supported = true
         break
       case 'HEIGHT':
         assertTracks(binding, where)
-        channels.height = binding
+        channels.height = placed(node, binding, field)
         supported = true
         break
       case 'SCALE_X':
         assertTracks(binding, where)
-        channels.scaleX = binding
+        channels.scaleX = placed(node, binding, field)
         supported = true
         break
       case 'SCALE_Y':
         assertTracks(binding, where)
-        channels.scaleY = binding
+        channels.scaleY = placed(node, binding, field)
         supported = true
         break
       case 'SCALE_XY':
         assertTracks(binding, where)
-        channels.scaleXY = binding
+        channels.scaleXY = placed(node, binding, field)
         supported = true
         break
       case 'OPACITY':
         assertTracks(binding, where)
-        channels.opacity = binding
+        channels.opacity = placed(node, binding, field)
         supported = true
         break
       case 'PATH_TRIM_START':
         assertTracks(binding, where)
-        channels.pathTrimStart = binding
+        channels.pathTrimStart = placed(node, binding, field)
         supported = true
         break
       case 'PATH_TRIM_END':
         assertTracks(binding, where)
-        channels.pathTrimEnd = binding
+        channels.pathTrimEnd = placed(node, binding, field)
         supported = true
         break
       case 'TRANSFORM_3D_TRANSLATION_Z':
         assertTracks(binding, where)
-        channels.translateZ = binding
+        channels.translateZ = placed(node, binding, field)
         supported = true
         break
       case 'TRANSFORM_3D_ROTATION_X':
         assertTracks(binding, where)
-        channels.rotateX = binding
+        channels.rotateX = placed(node, binding, field)
         supported = true
         break
       case 'TRANSFORM_3D_ROTATION_Y':
         assertTracks(binding, where)
-        channels.rotateY = binding
+        channels.rotateY = placed(node, binding, field)
         supported = true
         break
       case 'TRANSFORM_3D_ROTATION_Z':
         assertTracks(binding, where)
-        channels.rotateZ = binding
+        channels.rotateZ = placed(node, binding, field)
         supported = true
         break
       case 'SCENE_3D_PERSPECTIVE':
         assertTracks(binding, where)
-        channels.perspective = binding
+        channels.perspective = placed(node, binding, field)
         supported = true
         break
       default: {
         const floatKey = FLOAT_FIELDS[field]
         if (floatKey) {
           assertTracks(binding, where)
-          channels[floatKey] = binding
+          channels[floatKey] = placed(node, binding, field)
           supported = true
           break
         }
@@ -865,7 +969,7 @@ function collectPaints(
     }
     const where = `${label} ${collection}[${index}]`
     assertTracks(paint, where)
-    into.push({ index: Number(index), binding: paint })
+    into.push({ index: Number(index), binding: placed(node, paint, `${collection}[${index}]`) })
     supported = true
   }
   return supported
@@ -890,7 +994,7 @@ function takeComponentProperty(
     return false
   }
   assertTracks(binding, where)
-  into.push({ propertyId, binding })
+  into.push({ propertyId, binding: placed(node, binding, `properties.${propertyId}`) })
   return true
 }
 
@@ -936,7 +1040,7 @@ function collectEffects(
       }
       const where = `${label} effects[${index}].${field}`
       assertTracks(binding, where)
-      assignEffectField(channel, field, binding)
+      assignEffectField(channel, field, placed(node, binding, `effects[${index}].${field}`))
       accepted = true
     }
     if (accepted) {
@@ -1416,7 +1520,8 @@ const DEBUG_HEADER = `// MotionSeq debug log.
 // boards[].nodes[].timelines
 //     Timelines reported by that node. Present on the same hosts as timelineOffset.
 // boards[].nodes[].styles
-//     Animation styles applied to the layer. They are not expanded into tracks and are not written into frames.
+//     Animation styles applied to the layer. Style-generated tracks, when present, are also under fields.
+//     They are not written into frames as styles.
 //     type, name, styleId, and id. duration, timelineOffset, description, and props are included when the style has them.
 //     A prop easing records its type, and cubicBezier or bounce only when that value is stored on the prop.
 //     A variable alias records type VARIABLE_ALIAS and id.
@@ -1430,6 +1535,8 @@ const DEBUG_HEADER = `// MotionSeq debug log.
 //     timelineDuration is the duration stored on the binding, in seconds.
 //     tracks keep API order. Each has id, keyframeOperation (SET, OFFSET, or SCALE), and keyframes in API order.
 //         Sampling sorts keyframes by timelinePosition.
+//         Style-generated tracks are timed from 0 inside the style. Sampling adds that style's timelineOffset.
+//         Manual keyframes already use timeline time and are not shifted. The times below stay the raw API values.
 //     keyframes[].timelinePosition is seconds. keyframes[].value is the stored value, including its type.
 //     keyframes[].easing is the easing stored on that keyframe: type, plus cubicBezier {x1, y1, x2, y2} or bounce
 //         when that object is on the keyframe. Preset control points and preset spring bounce are not filled in.
