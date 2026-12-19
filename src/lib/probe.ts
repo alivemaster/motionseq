@@ -1,5 +1,14 @@
 const RESERVED = new Set(['fills', 'strokes', 'effects'])
 
+// Figma types these as always present. Empty SLOT nodes have returned null at runtime.
+export function motionMap<T extends object>(value: unknown): T | null {
+  return value !== null && typeof value === 'object' ? (value as T) : null
+}
+
+export function motionList<T>(value: unknown): readonly T[] {
+  return Array.isArray(value) ? value : []
+}
+
 export function stripMotion(root: SceneNode): string[] {
   const errors: string[] = []
   // Instance sublayers reject animation edits. Detach those instances on the clone first.
@@ -7,7 +16,7 @@ export function stripMotion(root: SceneNode): string[] {
   detachSublayerMotion(root, errors)
   if (errors.length > 0) return errors
   eachNode(root, (node) => {
-    for (const style of [...node.animationStyles]) {
+    for (const style of [...motionList<AppliedAnimationStyle>(node.animationStyles)]) {
       try {
         node.removeAnimationStyle(style.id)
       } catch (error) {
@@ -49,8 +58,9 @@ function collectDetachTargets(
 }
 
 function nodeNeedsDirectMotionEdit(node: SceneNode): boolean {
-  if (node.animationStyles.length > 0) return true
-  return hasDirectAnimation(node.animations)
+  if (motionList(node.animationStyles).length > 0) return true
+  const animations = motionMap<Animations>(node.animations)
+  return animations ? hasDirectAnimation(animations) : false
 }
 
 function hasDirectAnimation(animations: Animations): boolean {
@@ -87,7 +97,8 @@ function isAnimationBinding(value: object): value is KeyframeBinding {
 }
 
 function removeManual(node: SceneNode, errors: string[]): void {
-  const tracks = node.manualKeyframeTracks
+  const tracks = motionMap<ManualKeyframeTracks>(node.manualKeyframeTracks)
+  if (!tracks) return
   for (const key of Object.keys(tracks)) {
     if (RESERVED.has(key)) continue
     const field = key as KeyframePropertyFieldName

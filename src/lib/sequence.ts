@@ -19,7 +19,7 @@ import {
 import { assertEasingSupported, expectColor, expectFloat, expectVector, sampleBinding, sampleTimes } from './interpolate'
 import type { ExportItem, ExportRequest, FrameReport, ImageFormat, ScaleRow, SummaryMessage } from './messages'
 import { clearsBackground, fileName, foldersFor, itemFromScale, resolvedPrefix, skipReason, zipNameFor, zipPath } from './names'
-import { stripMotion } from './probe'
+import { motionList, motionMap, stripMotion } from './probe'
 
 const EXPORT_PREFIX = 'MotionSeq export - '
 const PROBE_PREFIX = 'MotionSeq probe - '
@@ -1067,7 +1067,9 @@ function inspect(target: Target): Inspection {
   }
   const scan: Scan = { plans: [], notes: [], sawManual: false, issue: null }
   walk(target.frame, (node, indexPath, label) => {
-    const channels = readChannels(node, node.animations, label, scan)
+    const animations = motionMap<Animations>(node.animations)
+    if (!animations) return
+    const channels = readChannels(node, animations, label, scan)
     if (channels) scan.plans.push({ indexPath, label, channels })
   })
   empty.report.duration = duration
@@ -1559,7 +1561,7 @@ function readBoardMotion(frame: FrameNode, name: string): DebugBoard {
 }
 
 function readMotionNode(node: SceneNode, label: string): DebugMotionNode | null {
-  const styles = node.animationStyles.map(copyStyle)
+  const styles = motionList<AppliedAnimationStyle>(node.animationStyles).map(copyStyle)
   const fields = readMotionFields(node)
   if (styles.length === 0 && fields.length === 0) return null
   const aspect = readDebugAspect(node)
@@ -1614,24 +1616,25 @@ function readDebugAspect(node: SceneNode): { x: number; y: number } | undefined 
 }
 
 function readMotionFields(node: SceneNode): DebugMotionField[] {
-  const animations = node.animations
-  const manual = node.manualKeyframeTracks
+  const animations = motionMap<Animations>(node.animations)
   const fields: DebugMotionField[] = []
+  if (!animations) return fields
+  const manual = motionMap<ManualKeyframeTracks>(node.manualKeyframeTracks)
   for (const key of Object.keys(animations)) {
     if (key === 'fills') {
-      pushPaintFields(fields, 'fills', animations.fills, manual.fills)
+      pushPaintFields(fields, 'fills', animations.fills, manual?.fills)
       continue
     }
     if (key === 'strokes') {
-      pushPaintFields(fields, 'strokes', animations.strokes, manual.strokes)
+      pushPaintFields(fields, 'strokes', animations.strokes, manual?.strokes)
       continue
     }
     if (key === 'effects') {
-      pushEffectFields(fields, animations.effects, manual.effects)
+      pushEffectFields(fields, animations.effects, manual?.effects)
       continue
     }
     const name = key as KeyframePropertyFieldName
-    pushBinding(fields, key, animations[name], manual[name])
+    pushBinding(fields, key, animations[name], manual?.[name])
   }
   return fields
 }
