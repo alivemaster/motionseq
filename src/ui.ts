@@ -104,11 +104,10 @@ window.onmessage = (event: MessageEvent<{ pluginMessage?: UiMessage }>) => {
   if (!message) return
   if (message.type === 'summary') {
     summary = message
-    if (!itemsDirty) {
-      const scales = message.frames[0]?.scales
-      const items = scales && scales.length > 0 ? scales.map((row) => itemFromScale(row)) : [DEFAULT_ITEM]
-      showRows(items)
-    } else if (!exporting) update()
+    itemsDirty = false
+    const scales = message.frames[0]?.scales
+    const items = scales && scales.length > 0 ? scales.map((row) => itemFromScale(row)) : [DEFAULT_ITEM]
+    showRows(items)
     return
   }
   if (message.type === 'export-begin') {
